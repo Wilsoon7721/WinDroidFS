@@ -221,7 +221,7 @@ impl WinUsbSwap {
             // it works straight away when nothing holds the device and needs a replug when
             // something does. So say who is holding it and wait, rather than giving up.
             let blocked = match setupapi::remove_and_reenumerate(instance_id) {
-                Ok(()) => false,
+                Ok(()) | Err(DriverError::DeviceNotFound(_)) => false,
                 Err(DriverError::RemovalRefused {
                     vetoed_by,
                     veto_reason,
@@ -341,6 +341,19 @@ fn finish_active_swap() -> Result<RollbackOutcome, DriverError> {
 // Rollback logic
 // ===========================================================================
 
+const RESTART_GRACE: Duration = Duration::from_secs(5);
+
+fn settled_presence(instance_id: &str, grace: Duration) -> Presence {
+    let deadline = Instant::now() + grace;
+    loop {
+        let presence = setupapi::presence(instance_id);
+        if matches!(presence, Presence::Present) || Instant::now() >= deadline {
+            return presence;
+        }
+        sleep(Duration::from_millis(250));
+    }
+}
+
 fn restore(entry: &JournalEntry) -> Result<RollbackOutcome, DriverError> {
     let (set, node) = match DevInfoSet::open(&entry.instance_id) {
         Ok(found) => found,
@@ -354,7 +367,7 @@ fn restore(entry: &JournalEntry) -> Result<RollbackOutcome, DriverError> {
         return Ok(RollbackOutcome::NothingToDo);
     }
 
-    match setupapi::presence(&entry.instance_id) {
+    match settled_presence(&entry.instance_id, RESTART_GRACE) {
         // Uninstall driver and remove devnode after disconnect
         Presence::Disconnected => {
             if let Some(winusb) = pick_winusb(&drivers) {
