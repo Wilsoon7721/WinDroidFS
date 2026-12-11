@@ -80,9 +80,14 @@ impl ServiceState {
                 }
                 // Finish any previous swap first, so we never hold two at once.
                 self.active_swap = None;
+                let before = driver::describe_state(&instance_id);
                 match WinUsbSwap::begin(&instance_id) {
                     Ok(swap) => {
-                        let detail = format!("{instance_id} {}", swap.detail());
+                        let detail = format!(
+                            "{instance_id} {}; before: {before}; after: {}",
+                            swap.detail(),
+                            driver::describe_state(&instance_id)
+                        );
                         self.active_swap = Some(swap);
                         Response::Ok { detail }
                     }

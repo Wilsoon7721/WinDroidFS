@@ -212,7 +212,11 @@ fn main() {
         settings.save();
     }
     logging::set_file_logging(settings.log);
-    log::info!("WinDroidFS {} started.", env!("CARGO_PKG_VERSION"));
+    log::info!(
+        "WinDroidFS {} started on {}.",
+        env!("CARGO_PKG_VERSION"),
+        logging::windows_version()
+    );
 
     if std::env::args().any(|arg| arg == "--installed") {
         std::thread::spawn(|| {

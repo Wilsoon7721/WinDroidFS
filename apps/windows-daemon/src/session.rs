@@ -1248,10 +1248,13 @@ fn handshake_with_retries(
     pid: u16,
     timeout: Duration,
 ) -> rusb::Result<Result<(), String>> {
-    let deadline = Instant::now() + timeout;
-    let mut last_problem;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut last_problem = String::new();
+    let mut attempts = 0u32;
 
     loop {
+        attempts += 1;
         let attempt = {
             let context = Context::new()?;
             match find_device(&context, vid, pid)? {
@@ -1261,8 +1264,22 @@ fn handshake_with_retries(
         };
 
         match attempt {
-            Attempt::Started => return Ok(Ok(())),
-            Attempt::NotReady(why) => last_problem = why,
+            Attempt::Started => {
+                log::info!(
+                    "AOA handshake accepted on attempt {attempts} after {:.1}s.",
+                    started.elapsed().as_secs_f32()
+                );
+                return Ok(Ok(()));
+            }
+            Attempt::NotReady(why) => {
+                if why != last_problem {
+                    log::info!(
+                        "AOA attempt {attempts} at {:.1}s: {why}",
+                        started.elapsed().as_secs_f32()
+                    );
+                }
+                last_problem = why;
+            }
         }
 
         if Instant::now() >= deadline {
