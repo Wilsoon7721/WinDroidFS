@@ -150,9 +150,8 @@ fn parse_link(value: &str) -> LinkChoice {
 }
 
 fn path() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
     Some(
-        PathBuf::from(appdata)
+        windroidfs::folders::roaming_app_data()?
             .join("WinDroidFS")
             .join("settings.ini"),
     )

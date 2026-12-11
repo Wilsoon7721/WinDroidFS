@@ -10,12 +10,15 @@ use rusb::{
     Context, Device, DeviceHandle, Direction, Recipient, RequestType, TransferType, UsbContext,
 };
 
-use crate::android::{aoa_identities, is_aoa_identity, is_normal_android_identity};
+use crate::android::{
+    ADB_INTERFACE, InterfaceClass, PHONE_MAKER_VIDS, Recognised, aoa_identities,
+    describe_interfaces, is_aoa_identity, may_be_phone, recognise,
+};
 use crate::driver;
 use crate::global_drive;
 use crate::ipc::transport::send;
 use crate::ipc::{Request, Response};
-use crate::phone::PhoneClient;
+use crate::phone::{PhoneClient, PhoneError};
 use crate::phone_versions::{self, Verdict};
 use crate::windroid::Pong;
 use crate::{adb, tether, webdav, wifi, winfsp_fs};
@@ -35,6 +38,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FIND_PHONE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Windows sometimes refuses a driver swap while the phone is still settling after re-enumerating.
 const SWAP_ATTEMPTS: u32 = 3;
+const STORAGE_CHECK_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -69,7 +73,10 @@ pub enum LinkChoice {
 /// Whether connecting may need the driver service. Only Direct USB swaps drivers.
 pub fn needs_service(link: LinkChoice) -> bool {
     match link {
-        LinkChoice::Auto => tether::phone_address().is_none() && adb::phone().is_none(),
+        LinkChoice::Auto => {
+            tether::phone_address().is_none()
+                && !(usb_debugging_on() && adb::phone_without_holding_it().is_some())
+        }
         LinkChoice::DirectUsb => true,
         LinkChoice::Tethering | LinkChoice::Adb | LinkChoice::Wifi => false,
     }
@@ -118,6 +125,18 @@ pub enum Event {
         webdav: bool,
         /// How fast the USB link is - see [`speed_advice`].
         usb_speed: UsbSpeed,
+        route: Route,
+    },
+    StorageMounted {
+        drive: char,
+        name: String,
+    },
+    StorageUnmounted {
+        drive: char,
+    },
+    StorageUnreadable {
+        device_name: String,
+        name: String,
     },
 }
 
@@ -195,6 +214,7 @@ pub struct Presence {
     link: LinkChoice,
     /// Whether an Android phone is on USB at ALL (ignores accessory vs regular USB)
     usb: bool,
+    debugging: bool,
     tether: Option<SocketAddr>,
     adb: bool,
     wifi: bool,
@@ -226,6 +246,7 @@ impl Presence {
 pub fn presence(link: LinkChoice) -> Presence {
     let tether = tether::phone_address();
     let usb = !usb_phones().is_empty();
+    let debugging = link == LinkChoice::Auto && usb && usb_debugging_on();
     let adb = link == LinkChoice::Adb && adb::phone().is_some();
     let wifi = match link {
         LinkChoice::Wifi => wifi::reachable(),
@@ -235,6 +256,7 @@ pub fn presence(link: LinkChoice) -> Presence {
     Presence {
         link,
         usb,
+        debugging,
         tether,
         adb,
         wifi,
@@ -259,12 +281,69 @@ fn usb_phones() -> Vec<(u16, u16)> {
         .filter_map(|device| {
             let desc = device.device_descriptor().ok()?;
             let (vid, pid) = (desc.vendor_id(), desc.product_id());
-            (is_normal_android_identity(vid, pid) || is_aoa_identity(vid, pid))
+            (is_aoa_identity(vid, pid) || recognise_device(&device, vid, pid).is_some())
                 .then_some((vid, pid))
         })
         .collect();
     phones.sort_unstable();
     phones
+}
+
+fn usb_debugging_on() -> bool {
+    let Ok(context) = Context::new() else {
+        return false;
+    };
+    let Ok(devices) = context.devices() else {
+        return false;
+    };
+    devices.iter().any(|device| {
+        device.device_descriptor().is_ok_and(|desc| {
+            let (vid, pid) = (desc.vendor_id(), desc.product_id());
+            let interfaces = usb_interfaces(&device);
+            interfaces.contains(&ADB_INTERFACE)
+                && (is_aoa_identity(vid, pid) || recognise(vid, pid, &interfaces).is_some())
+        })
+    })
+}
+
+pub fn usb_interfaces(device: &Device<Context>) -> Vec<InterfaceClass> {
+    let config = device
+        .active_config_descriptor()
+        .or_else(|_| device.config_descriptor(0));
+    let Ok(config) = config else {
+        return Vec::new();
+    };
+    let mut classes = Vec::new();
+    for interface in config.interfaces() {
+        for d in interface.descriptors() {
+            let class = (d.class_code(), d.sub_class_code(), d.protocol_code());
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
+        }
+    }
+    classes
+}
+
+static SKIPPED: std::sync::Mutex<Vec<(u16, u16)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn recognise_device(device: &Device<Context>, vid: u16, pid: u16) -> Option<Recognised> {
+    if is_aoa_identity(vid, pid) {
+        return None;
+    }
+    let interfaces = usb_interfaces(device);
+    let recognised = recognise(vid, pid, &interfaces);
+    if recognised.is_none() && may_be_phone(&interfaces) {
+        let mut skipped = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+        if !skipped.contains(&(vid, pid)) {
+            skipped.push((vid, pid));
+            log::info!(
+                "Not treating {vid:04X}:{pid:04X} as a phone: unknown vendor ({}). Turn on USB debugging on the phone if it is one.",
+                describe_interfaces(&interfaces)
+            );
+        }
+    }
+    recognised
 }
 
 /// Connect to the phone, mount it, and stay mounted until `stop` is requested or the phone goes away.
@@ -336,6 +415,7 @@ fn connect_and_serve(
             device_name,
             forward,
             limited_folders,
+            route,
             ..
         }) => {
             // adb's Android/data access goes around the phone app, so not when the phone limits what's shared
@@ -343,7 +423,7 @@ fn connect_and_serve(
                 .as_ref()
                 .filter(|_| !limited_folders)
                 .map(|f| f.phone().clone());
-            let ended = serve(phone, &device_name, adb, options, stop, on_event);
+            let ended = serve(phone, &device_name, route, adb, options, stop, on_event);
             drop(forward);
             ended
         }
@@ -410,8 +490,14 @@ fn connect_phone(
     }
 
     // Also before Direct USB, which needs the adb server to let go of the phone
-    if matches!(link, LinkChoice::Auto | LinkChoice::Adb) {
-        match adb::phone() {
+    let ask_adb = link == LinkChoice::Adb || (link == LinkChoice::Auto && usb_debugging_on());
+    if ask_adb {
+        let found = if link == LinkChoice::Adb {
+            adb::phone()
+        } else {
+            adb::phone_without_holding_it()
+        };
+        match found {
             Some(phone) => {
                 log::info!("Found {} through adb.", phone.serial);
                 return Ok(connect_adb(&phone, stop, on_event));
@@ -421,7 +507,13 @@ fn connect_phone(
                     "adb doesn't see the phone. Turn on USB debugging, allow this PC on the phone, and install Android's platform-tools.",
                 )));
             }
-            None => {}
+            None => {
+                if adb::server_running() {
+                    log::warn!(
+                        "⚠️  adb is running but doesn't list the phone as ready, and may hold it. Allow this PC on the phone, or close what's using adb (Android Studio, `adb kill-server`), if Direct USB stalls."
+                    );
+                }
+            }
         }
     }
 
@@ -658,16 +750,18 @@ fn phone_is_tethering() -> bool {
         return false;
     };
     devices.iter().any(|device| {
-        device
-            .device_descriptor()
-            .is_ok_and(|desc| is_normal_android_identity(desc.vendor_id(), desc.product_id()))
-            && device.active_config_descriptor().is_ok_and(|config| {
-                config.interfaces().any(|interface| {
-                    interface.descriptors().any(|d| {
-                        is_network_interface(d.class_code(), d.sub_class_code(), d.protocol_code())
-                    })
+        device.device_descriptor().is_ok_and(|desc| {
+            let (vid, pid) = (desc.vendor_id(), desc.product_id());
+            !is_aoa_identity(vid, pid)
+                && (PHONE_MAKER_VIDS.contains(&vid)
+                    || recognise(vid, pid, &usb_interfaces(&device)).is_some())
+        }) && device.active_config_descriptor().is_ok_and(|config| {
+            config.interfaces().any(|interface| {
+                interface.descriptors().any(|d| {
+                    is_network_interface(d.class_code(), d.sub_class_code(), d.protocol_code())
                 })
             })
+        })
     })
 }
 
@@ -787,6 +881,7 @@ fn unpublish_drive(drive: char) {
 fn serve(
     phone: PhoneClient,
     device_name: &str,
+    route: Route,
     adb: Option<adb::AdbPhone>,
     options: &Options,
     stop: &Stop,
@@ -812,19 +907,24 @@ fn serve(
                     );
                 }
                 log::info!("💽 \"{label}\" is mounted at {}:\\.", mount.drive);
-                global_drive::label_in_explorer(label);
+                global_drive::label_in_explorer(&mount.share, label);
                 let published = publish_drive(mount.drive);
                 on_event(Event::Mounted {
                     drive: mount.drive,
                     device_name: device_name.to_string(),
                     webdav: false,
                     usb_speed: phone.usb_speed(),
+                    route,
                 });
+                let mut storage = ExtraStorage::new(&phone, device_name, options);
+                storage.sync(on_event);
                 let ended = wait_while_mounted(&phone, stop, || {
                     if mount.take_restricted_hit() {
                         on_event(Event::RestrictedFolder);
                     }
+                    storage.tick(on_event);
                 });
+                storage.unmount_all(on_event);
                 log::info!("Unmounting {}:...", mount.drive);
                 if published {
                     unpublish_drive(mount.drive);
@@ -844,7 +944,150 @@ fn serve(
             }
         }
     }
-    mount_webdav(phone, device_name, options.drive, stop, on_event)
+    mount_webdav(phone, device_name, route, options.drive, stop, on_event)
+}
+
+struct ExtraDrive {
+    id: String,
+    mount: winfsp_fs::Mount,
+    published: bool,
+}
+
+struct ExtraStorage<'a> {
+    phone: &'a PhoneClient,
+    device_name: &'a str,
+    options: &'a Options,
+    drives: Vec<ExtraDrive>,
+    failed: Vec<String>,
+    warned: Vec<String>,
+    supported: bool,
+    next_check: Instant,
+}
+
+impl<'a> ExtraStorage<'a> {
+    fn new(phone: &'a PhoneClient, device_name: &'a str, options: &'a Options) -> Self {
+        ExtraStorage {
+            phone,
+            device_name,
+            options,
+            drives: Vec::new(),
+            failed: Vec::new(),
+            warned: Vec::new(),
+            supported: true,
+            next_check: Instant::now(),
+        }
+    }
+
+    fn tick(&mut self, on_event: &dyn Fn(Event)) {
+        if self.supported && Instant::now() >= self.next_check {
+            self.sync(on_event);
+        }
+    }
+
+    fn sync(&mut self, on_event: &dyn Fn(Event)) {
+        self.next_check = Instant::now() + STORAGE_CHECK_EVERY;
+        let volumes = match self.phone.storage_volumes() {
+            Ok(volumes) => volumes,
+            Err(PhoneError::UnexpectedReply) => {
+                self.supported = false;
+                return;
+            }
+            Err(e) => {
+                log::debug!("Couldn't list the phone's storage: {e}");
+                return;
+            }
+        };
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.drives)
+            .into_iter()
+            .partition(|drive| volumes.iter().any(|v| v.id == drive.id));
+        self.drives = kept;
+        for drive in gone {
+            log::info!(
+                "📤 The phone's storage at {}: went away.",
+                drive.mount.drive
+            );
+            unmount_extra(drive, on_event);
+        }
+        self.failed.retain(|id| volumes.iter().any(|v| v.id == *id));
+        self.warned
+            .retain(|id| volumes.iter().any(|v| v.id == *id && v.unreadable));
+
+        let (unreadable, volumes): (Vec<_>, Vec<_>) =
+            volumes.into_iter().partition(|v| v.unreadable);
+        for volume in unreadable {
+            if self.warned.contains(&volume.id) {
+                continue;
+            }
+            let name = if volume.label.trim().is_empty() {
+                "storage".to_string()
+            } else {
+                volume.label.clone()
+            };
+            log::warn!("⚠️  The phone found {name} but Android can't read it, so it isn't shown.");
+            on_event(Event::StorageUnreadable {
+                device_name: self.device_name.to_string(),
+                name,
+            });
+            self.warned.push(volume.id);
+        }
+
+        for volume in volumes {
+            let known =
+                self.drives.iter().any(|d| d.id == volume.id) || self.failed.contains(&volume.id);
+            if volume.id.is_empty() || known {
+                continue;
+            }
+            let name = if volume.label.trim().is_empty() {
+                "Storage".to_string()
+            } else {
+                volume.label.clone()
+            };
+            let mount_options = winfsp_fs::MountOptions {
+                label: winfsp_fs::storage_label(self.device_name, &name),
+                drive: DriveChoice::Auto,
+                read_only: self.options.read_only,
+                hide_dotfiles: self.options.hide_dotfiles,
+                adb: None,
+            };
+            match winfsp_fs::mount(self.phone.on_volume(&volume.id), &mount_options) {
+                Ok(mount) => {
+                    let label = &mount_options.label;
+                    log::info!("💽 \"{label}\" is mounted at {}:\\.", mount.drive);
+                    global_drive::label_in_explorer(&mount.share, label);
+                    let published = publish_drive(mount.drive);
+                    on_event(Event::StorageMounted {
+                        drive: mount.drive,
+                        name,
+                    });
+                    self.drives.push(ExtraDrive {
+                        id: volume.id,
+                        mount,
+                        published,
+                    });
+                }
+                Err(e) => {
+                    log::warn!("⚠️  Couldn't mount the phone's {name} ({e}).");
+                    self.failed.push(volume.id);
+                }
+            }
+        }
+    }
+
+    fn unmount_all(&mut self, on_event: &dyn Fn(Event)) {
+        for drive in self.drives.drain(..) {
+            unmount_extra(drive, on_event);
+        }
+    }
+}
+
+fn unmount_extra(drive: ExtraDrive, on_event: &dyn Fn(Event)) {
+    let letter = drive.mount.drive;
+    log::info!("Unmounting {letter}:...");
+    if drive.published {
+        unpublish_drive(letter);
+    }
+    drive.mount.unmount();
+    on_event(Event::StorageUnmounted { drive: letter });
 }
 
 /// If this side ended the connection, tell the phone, so its app shows it as ended at once.
@@ -855,7 +1098,7 @@ fn say_goodbye(phone: &PhoneClient, ended: &Ended) {
 }
 
 /// Block until a stop is requested or the phone goes away, and say which. `tick` runs every quarter second meanwhile.
-fn wait_while_mounted(phone: &PhoneClient, stop: &Stop, tick: impl Fn()) -> Ended {
+fn wait_while_mounted(phone: &PhoneClient, stop: &Stop, mut tick: impl FnMut()) -> Ended {
     while phone.is_connected() {
         tick();
         if stop.sleep(Duration::from_millis(250)) {
@@ -874,6 +1117,7 @@ fn wait_while_mounted(phone: &PhoneClient, stop: &Stop, tick: impl Fn()) -> Ende
 fn mount_webdav(
     phone: PhoneClient,
     device_name: &str,
+    route: Route,
     drive: DriveChoice,
     stop: &Stop,
     on_event: &dyn Fn(Event),
@@ -916,6 +1160,7 @@ fn mount_webdav(
         device_name: device_name.to_string(),
         webdav: true,
         usb_speed: phone.usb_speed(),
+        route,
     });
 
     let ended = wait_while_mounted(&phone, stop, || {});
@@ -941,7 +1186,14 @@ fn find_phone(stop: &Stop, timeout: Duration) -> rusb::Result<Option<Found>> {
         for device in context.devices()?.iter() {
             let desc = device.device_descriptor()?;
             let (vid, pid) = (desc.vendor_id(), desc.product_id());
-            if is_normal_android_identity(vid, pid) {
+            if let Some(why) = recognise_device(&device, vid, pid) {
+                log::info!(
+                    "Found {vid:04X}:{pid:04X} at bus {} port {} ({}; interfaces {}).",
+                    device.bus_number(),
+                    device.port_number(),
+                    why.reason(),
+                    describe_interfaces(&usb_interfaces(&device))
+                );
                 return Ok(Some(Found::Normal(vid, pid)));
             }
             if is_aoa_identity(vid, pid) {
@@ -954,13 +1206,16 @@ fn find_phone(stop: &Stop, timeout: Duration) -> rusb::Result<Option<Found>> {
     }
 }
 
+const DEVICE_LIST_WAIT: Duration = Duration::from_secs(10);
+
 /// Swap the phone onto WinUSB, send the AOA handshake, then put its driver back. `Err` says why for the user.
 fn handshake_with_driver_swap(vid: u16, pid: u16) -> rusb::Result<Result<(), String>> {
     let mut attempt = 1;
     let instance_id = loop {
-        let Some(instance_id) = driver::find_connected_device(vid, pid) else {
+        let Some(instance_id) = driver::wait_for_device(&[(vid, pid)], DEVICE_LIST_WAIT) else {
             return Ok(Err(format!(
-                "Found {vid:04X}:{pid:04X} over USB, but not in Windows' device list."
+                "Found {vid:04X}:{pid:04X} over USB, but Windows didn't list it within {} seconds.",
+                DEVICE_LIST_WAIT.as_secs()
             )));
         };
         match send(&Request::BeginSwap {
@@ -1038,10 +1293,13 @@ fn handshake_with_retries(
     pid: u16,
     timeout: Duration,
 ) -> rusb::Result<Result<(), String>> {
-    let deadline = Instant::now() + timeout;
-    let mut last_problem;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut last_problem = String::new();
+    let mut attempts = 0u32;
 
     loop {
+        attempts += 1;
         let attempt = {
             let context = Context::new()?;
             match find_device(&context, vid, pid)? {
@@ -1051,8 +1309,22 @@ fn handshake_with_retries(
         };
 
         match attempt {
-            Attempt::Started => return Ok(Ok(())),
-            Attempt::NotReady(why) => last_problem = why,
+            Attempt::Started => {
+                log::info!(
+                    "AOA handshake accepted on attempt {attempts} after {:.1}s.",
+                    started.elapsed().as_secs_f32()
+                );
+                return Ok(Ok(()));
+            }
+            Attempt::NotReady(why) => {
+                if why != last_problem {
+                    log::info!(
+                        "AOA attempt {attempts} at {:.1}s: {why}",
+                        started.elapsed().as_secs_f32()
+                    );
+                }
+                last_problem = why;
+            }
         }
 
         if Instant::now() >= deadline {
@@ -1210,6 +1482,35 @@ fn find_aoa_endpoints(device: &Device<Context>) -> rusb::Result<Option<(u8, u8, 
 mod tests {
     use super::*;
 
+    #[test]
+    fn warns_once_about_storage_android_cant_read() {
+        let root =
+            std::env::temp_dir().join(format!("windroidfs-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let volume = crate::windroid::StorageVolume {
+            id: "unreadable-0".into(),
+            label: "USB storage 1".into(),
+            removable: true,
+            unreadable: true,
+            ..Default::default()
+        };
+        let phone = PhoneClient::local_with_volumes(root.clone(), vec![(volume, root.clone())]);
+        let options = Options::default();
+        let events = std::cell::RefCell::new(Vec::new());
+        let on_event = |event: Event| events.borrow_mut().push(event);
+        let mut storage = ExtraStorage::new(&phone, "Pixel", &options);
+        storage.sync(&on_event);
+        storage.sync(&on_event);
+        let events = events.into_inner();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            Event::StorageUnreadable { device_name, name } if device_name == "Pixel" && name == "USB storage 1"
+        ));
+        assert!(storage.drives.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn seen(link: LinkChoice, usb: bool, tether: bool) -> Presence {
         Presence {
             link,
@@ -1217,6 +1518,17 @@ mod tests {
             tether: tether.then(|| "192.168.42.129:9999".parse().unwrap()),
             ..Presence::default()
         }
+    }
+
+    #[test]
+    fn turning_on_usb_debugging_counts_as_a_change() {
+        let held = seen(LinkChoice::Auto, true, false);
+        let mut now = held.clone();
+        now.debugging = true;
+        assert_ne!(held, now);
+        let mut settled = held.clone();
+        settled.adopt_usb(&now);
+        assert_ne!(settled, now);
     }
 
     #[test]

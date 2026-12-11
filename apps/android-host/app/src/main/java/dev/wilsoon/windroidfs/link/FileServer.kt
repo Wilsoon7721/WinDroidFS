@@ -17,6 +17,8 @@ import dev.wilsoon.windroidfs.protocol.WinDroidProto.Pong
 import dev.wilsoon.windroidfs.protocol.WinDroidProto.RenameRequest
 import dev.wilsoon.windroidfs.protocol.WinDroidProto.SetTimesRequest
 import dev.wilsoon.windroidfs.protocol.WinDroidProto.StatResponse
+import dev.wilsoon.windroidfs.protocol.WinDroidProto.StorageVolume
+import dev.wilsoon.windroidfs.protocol.WinDroidProto.StorageVolumesResponse
 import dev.wilsoon.windroidfs.protocol.WinDroidProto.TruncateRequest
 import dev.wilsoon.windroidfs.protocol.WinDroidProto.VolumeInfoResponse
 import dev.wilsoon.windroidfs.protocol.WinDroidProto.WriteRequest
@@ -26,6 +28,8 @@ import java.io.RandomAccessFile
 
 /** Progress of the file being written. [bytesTotal] is its current size, which Explorer sets up front. */
 data class WriteProgress(val fileName: String, val bytesDone: Long, val bytesTotal: Long)
+
+data class StorageRoot(val id: String, val label: String, val removable: Boolean, val dir: File?)
 
 /**
  * Answers the PC's file requests against shared storage. Every path is checked to stay inside
@@ -44,9 +48,12 @@ class FileServer(
     private val exposedFolders: () -> Set<String>? = { null },
     /** True until the owner confirms with a fingerprint. Only pings, volume and goodbye are answered meanwhile. */
     private val locked: () -> Boolean = { false },
+    private val extraVolumes: () -> List<StorageRoot> = { emptyList() },
     private val onFileChanged: (File) -> Unit = {},
 ) {
-    private val rootPath: String = root.canonicalPath
+    private val internalPath: String = root.canonicalPath
+    private var rootPath: String = internalPath
+    private var volumes: List<StorageRoot> = emptyList()
 
     /** The file being written, kept open between requests until the PC flushes it. */
     private var writer: OpenWriter? = null
@@ -64,14 +71,18 @@ class FileServer(
     /** Build the reply to [request]. Always echoes its `request_id`. */
     fun handle(request: Packet): Packet {
         val reply = Packet.newBuilder().setRequestId(request.requestId)
+        val volumeRoot = rootOf(request.volumeId)
         val refused = when {
-            request.hasPing() || request.hasVolumeRequest() || request.hasGoodbye() -> null
+            request.hasPing() || request.hasGoodbye() -> null
+            volumeRoot == null -> ErrorCode.NOT_FOUND to "That storage isn't there anymore"
+            request.hasVolumeRequest() -> null
             locked() -> ErrorCode.ACCESS_DENIED to "Unlock WinDroidFS on the phone first"
             // Not "access denied": a folder that isn't shared shouldn't seem to be there at all
             pathsOf(request).any(::isHidden) -> ErrorCode.NOT_FOUND to "No such file or folder"
             else -> null
         }
         if (refused != null) return refuse(reply, request, refused.first, refused.second)
+        rootPath = volumeRoot ?: internalPath
 
         when {
             request.hasPing() ->
@@ -96,6 +107,7 @@ class FileServer(
             request.hasRenameRequest() -> reply.setOpResponse(rename(request.renameRequest))
             request.hasSetTimesRequest() -> reply.setOpResponse(setTimes(request.setTimesRequest))
             request.hasFlushRequest() -> reply.setOpResponse(flush(request.flushRequest.path))
+            request.hasStorageRequest() -> reply.setStorageResponse(storageVolumes())
             // Unknown request: reply with just the id, so the PC fails fast.
             else -> Unit
         }
@@ -105,6 +117,35 @@ class FileServer(
     /** Close the file being written, if any. Call when the link ends. */
     fun close() {
         closeWriter()
+    }
+
+    private fun rootOf(volumeId: String): String? {
+        if (volumeId.isEmpty()) return internalPath
+        val known = volumes.find { it.id == volumeId } ?: run {
+            volumes = extraVolumes()
+            volumes.find { it.id == volumeId }
+        }
+        val dir = known?.dir ?: return null
+        return runCatching { dir.canonicalPath }.getOrNull()
+    }
+
+    private fun storageVolumes(): StorageVolumesResponse {
+        volumes = extraVolumes()
+        val reply = StorageVolumesResponse.newBuilder()
+        for (volume in volumes) {
+            val entry = StorageVolume.newBuilder()
+                .setId(volume.id)
+                .setLabel(volume.label)
+                .setRemovable(volume.removable)
+            val dir = volume.dir
+            if (dir == null) {
+                reply.addVolumes(entry.setUnreadable(true))
+                continue
+            }
+            val stats = runCatching { StatFs(dir.path) }.getOrNull() ?: continue
+            reply.addVolumes(entry.setTotalBytes(stats.totalBytes).setFreeBytes(stats.availableBytes))
+        }
+        return reply.build()
     }
 
     /** The file at [path], or null if it would point outside shared storage. */

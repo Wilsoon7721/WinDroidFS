@@ -26,7 +26,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 use windroidfs::ipc::transport;
-use windroidfs::session::{self, DriveChoice, Ended, Event, LinkChoice, Options, Stop, UsbSpeed};
+use windroidfs::session::{
+    self, DriveChoice, Ended, Event, LinkChoice, Options, Route, Stop, UsbSpeed,
+};
 use windroidfs::usb_watch::UsbWatch;
 use windroidfs::{instance, logging, pairing, wifi};
 
@@ -58,6 +60,9 @@ const SETTLE: Duration = Duration::from_secs(20);
 const TETHER_RETRY: Duration = Duration::from_secs(2);
 
 const ICON_RESOURCE: u16 = 1;
+const ICON_CONNECTED: u16 = 2;
+const ICON_BUSY: u16 = 3;
+const ICON_PROBLEM: u16 = 4;
 
 /// WinFsp's FLOSS exception requires this notice and link in the user interface.
 const ABOUT_TEXT: &str = concat!(
@@ -88,6 +93,8 @@ enum Status {
         device_name: String,
         webdav: bool,
         usb_speed: UsbSpeed,
+        route: Route,
+        storage: Vec<(char, String)>,
     },
     /// The last connection ended or failed; waiting for the phone to be unplugged before trying again (see `supervise`).
     Ended(String),
@@ -109,17 +116,24 @@ impl Status {
                 device_name,
                 webdav,
                 usb_speed,
+                route,
+                storage,
             } => {
                 let name = if device_name.is_empty() {
                     "Phone"
                 } else {
                     device_name.as_str()
                 };
+                let extra: String = storage
+                    .iter()
+                    .map(|(drive, what)| format!(", {what} at {drive}:"))
+                    .collect();
                 let via = if *webdav { ", WebDAV" } else { "" };
-                format!(
-                    "{name} is mounted at {drive}: ({}{via})",
-                    session::speed_name(*usb_speed)
-                )
+                let link = match route {
+                    Route::DirectUsb => session::speed_name(*usb_speed),
+                    other => other.name(),
+                };
+                format!("{name} is mounted at {drive}: ({link}{via}){extra}")
             }
             Status::Ended(why) => why.clone(),
         }
@@ -138,6 +152,7 @@ struct Shared {
     restart: AtomicBool,
     /// Set by Reconnect: try again now, even though nothing about the phone changed since the last link ended.
     reconnect: AtomicBool,
+    manual: AtomicBool,
     quit: AtomicBool,
     /// Wakes when a USB device comes or goes, or when told to look again.
     watch: UsbWatch,
@@ -197,7 +212,11 @@ fn main() {
         settings.save();
     }
     logging::set_file_logging(settings.log);
-    log::info!("WinDroidFS {} started.", env!("CARGO_PKG_VERSION"));
+    log::info!(
+        "WinDroidFS {} started on {}.",
+        env!("CARGO_PKG_VERSION"),
+        logging::windows_version()
+    );
 
     if std::env::args().any(|arg| arg == "--installed") {
         std::thread::spawn(|| {
@@ -222,6 +241,7 @@ fn main() {
         session_stop: Mutex::new(Stop::new()),
         restart: AtomicBool::new(false),
         reconnect: AtomicBool::new(false),
+        manual: AtomicBool::new(false),
         quit: AtomicBool::new(false),
         watch: UsbWatch::new(),
         warned_speed: Mutex::new(None),
@@ -237,6 +257,21 @@ fn main() {
             .spawn(move || supervise(&shared))
             .expect("failed to start the supervisor thread")
     };
+    {
+        let (shared, quitting) = (shared.clone(), shared.clone());
+        wifi::watch(
+            move || {
+                let settings = shared.settings();
+                if settings.enabled
+                    && matches!(settings.link, LinkChoice::Auto | LinkChoice::Wifi)
+                    && shared.status() == Status::WaitingForPhone
+                {
+                    shared.watch.wake();
+                }
+            },
+            move || quitting.quit.load(Ordering::SeqCst),
+        );
+    }
 
     match Tray::new(&shared) {
         Ok(tray) => tray.run(&shared),
@@ -298,6 +333,7 @@ fn supervise(shared: &Shared) {
         if shared.reconnect.swap(false, Ordering::SeqCst) {
             held_at = None;
         }
+        let manual = shared.manual.swap(false, Ordering::SeqCst);
 
         let presence = session::presence(settings.link);
         // Straight after a link ended, the phone vanishing and reappearing on USB is re-enumeration, not a replug.
@@ -314,6 +350,9 @@ fn supervise(shared: &Shared) {
             }
             held_at = None;
             shared.set_status(Status::WaitingForPhone);
+            if manual {
+                notify::show("No phone found", nothing_found_hint(settings.link));
+            }
             shared.watch.wait(FALLBACK_POLL);
             continue;
         }
@@ -343,6 +382,7 @@ fn supervise(shared: &Shared) {
             link: settings.link,
         };
         let open_when_mounted = settings.open_on_mount && !remounting;
+        let announce_mount = manual || !settings.open_on_mount;
         remounting = false;
         let on_event = |event: Event| match event {
             Event::Connecting => shared.set_status(Status::Connecting),
@@ -368,6 +408,27 @@ fn supervise(shared: &Shared) {
                 required,
                 phone_shows_it,
             ),
+            Event::StorageMounted { drive, name } => {
+                if let Status::Mounted { mut storage, .. } = shared.status() {
+                    if announce_mount {
+                        notify::show(
+                            &format!("The phone's {name} is connected"),
+                            &format!("Mounted at {drive}:."),
+                        );
+                    }
+                    storage.push((drive, name));
+                    update_storage(shared, storage);
+                }
+            }
+            Event::StorageUnreadable { device_name, name } => {
+                warn_unreadable_storage(&device_name, &name)
+            }
+            Event::StorageUnmounted { drive } => {
+                if let Status::Mounted { mut storage, .. } = shared.status() {
+                    storage.retain(|(letter, _)| *letter != drive);
+                    update_storage(shared, storage);
+                }
+            }
             Event::PhoneNewer => {
                 let _ = shared.update_checks.send(updates::Check::PhoneNewer);
             }
@@ -376,12 +437,26 @@ fn supervise(shared: &Shared) {
                 device_name,
                 webdav,
                 usb_speed,
+                route,
             } => {
+                if announce_mount {
+                    let name = if device_name.is_empty() {
+                        "Your phone"
+                    } else {
+                        device_name.as_str()
+                    };
+                    notify::show(
+                        &format!("{name} is connected"),
+                        &format!("Mounted at {drive}: over {}.", route.name()),
+                    );
+                }
                 shared.set_status(Status::Mounted {
                     drive,
                     device_name,
                     webdav,
                     usb_speed,
+                    route,
+                    storage: Vec::new(),
                 });
                 warn_if_slow(shared, usb_speed);
                 if open_when_mounted {
@@ -391,6 +466,7 @@ fn supervise(shared: &Shared) {
         };
 
         let ended = session::run(&options, &stop, &on_event);
+        let was = shared.status();
         if matches!(ended, Ended::PhoneLost | Ended::ClosedByPhone)
             && session::presence(settings.link).tethered()
         {
@@ -408,8 +484,26 @@ fn supervise(shared: &Shared) {
         };
         held_at = Some(presence);
         ended_at = Instant::now();
+        if let Status::Mounted {
+            device_name,
+            route: Route::Wifi,
+            ..
+        } = &was
+        {
+            let name = if device_name.is_empty() {
+                "your phone"
+            } else {
+                device_name.as_str()
+            };
+            notify::show(
+                &format!("Lost the Wi-Fi connection to {name}"),
+                "Choose Connect now in the tray menu to try again.",
+            );
+        } else if manual {
+            notify::show("Couldn't connect", &message);
+        }
         shared.set_status(Status::Ended(format!(
-            "{message} Choose Reconnect, or replug the phone, to try again."
+            "{message} Choose Connect now, or replug the phone, to try again."
         )));
     }
 }
@@ -430,6 +524,7 @@ struct Tray {
     status: MenuItem,
     open: MenuItem,
     reconnect: MenuItem,
+    shown_icon: u16,
     enabled: CheckMenuItem,
     drives: Vec<(DriveChoice, CheckMenuItem)>,
     links: Vec<(LinkChoice, CheckMenuItem)>,
@@ -451,7 +546,7 @@ impl Tray {
 
         let status = MenuItem::new("", false, None);
         let open = MenuItem::new("Open drive", false, None);
-        let reconnect = MenuItem::new("Reconnect", false, None);
+        let reconnect = MenuItem::new("Connect now", false, None);
         let enabled =
             CheckMenuItem::new("Mount phones when plugged in", true, settings.enabled, None);
 
@@ -564,6 +659,7 @@ impl Tray {
             status,
             open,
             reconnect,
+            shown_icon: ICON_RESOURCE,
             enabled,
             drives,
             links,
@@ -612,8 +708,7 @@ impl Tray {
         } else if id == self.open.id() {
             open_drive(shared);
         } else if id == self.reconnect.id() {
-            shared.reconnect.store(true, Ordering::SeqCst);
-            shared.watch.wake();
+            connect_now(shared);
         } else if id == self.pair.id() {
             std::thread::spawn(pair_over_wifi);
         } else if id == self.forget.id() {
@@ -688,7 +783,11 @@ impl Tray {
             ..
         } = event
         {
-            open_drive(shared);
+            if can_connect_now(shared) {
+                connect_now(shared);
+            } else {
+                open_drive(shared);
+            }
         }
     }
 
@@ -734,9 +833,21 @@ impl Tray {
                 self.open.set_enabled(false);
             }
         }
-        self.reconnect
-            .set_enabled(matches!(status, Status::Ended(_)));
+        self.reconnect.set_enabled(can_connect_now(shared));
         self.enabled.set_checked(shared.settings().enabled);
+
+        let icon = match status {
+            Status::Mounted { .. } => ICON_CONNECTED,
+            Status::Connecting | Status::WaitingForApp | Status::WaitingForUnlock => ICON_BUSY,
+            Status::NoService | Status::Ended(_) => ICON_PROBLEM,
+            Status::Off | Status::WaitingForPhone => ICON_RESOURCE,
+        };
+        if icon != self.shown_icon
+            && let Ok(image) = Icon::from_resource(icon, None)
+        {
+            let _ = self.icon.set_icon(Some(image));
+            self.shown_icon = icon;
+        }
     }
 }
 
@@ -802,6 +913,27 @@ fn note_phone_outdated(
     });
 }
 
+fn warn_unreadable_storage(device_name: &str, name: &str) {
+    let phone = if device_name.is_empty() {
+        "Your phone"
+    } else {
+        device_name
+    };
+    let text = format!(
+        "{phone} found {name}, but Android can't read it, so WinDroidFS can't show it.\n\n\
+         Android reads only FAT32 and exFAT storage. Partitions in other formats, such as NTFS, \
+         or damaged ones, stay hidden. Linux partitions (ext4) aren't reported by Android at all.\n\n\
+         To open it, put it in this PC directly instead."
+    );
+    std::thread::spawn(move || {
+        message_box(
+            &text,
+            "WinDroidFS",
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    });
+}
+
 fn message_box(text: &str, caption: &str, style: u32) -> i32 {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (text, caption) = (wide(text), wide(caption));
@@ -857,6 +989,56 @@ fn open_log_folder() {
     };
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+}
+
+fn can_connect_now(shared: &Shared) -> bool {
+    shared.settings().enabled
+        && matches!(
+            shared.status(),
+            Status::WaitingForPhone | Status::Ended(_) | Status::NoService
+        )
+}
+
+fn connect_now(shared: &Shared) {
+    shared.manual.store(true, Ordering::SeqCst);
+    shared.reconnect.store(true, Ordering::SeqCst);
+    shared.set_status(Status::Connecting);
+    shared.watch.wake();
+}
+
+fn nothing_found_hint(link: LinkChoice) -> &'static str {
+    match link {
+        LinkChoice::Wifi => {
+            "Open WinDroidFS on a paired phone on the same Wi-Fi, then choose Connect now again."
+        }
+        LinkChoice::Adb => "Plug the phone in with USB debugging on, then try again.",
+        LinkChoice::Tethering => "Plug the phone in and turn on USB tethering, then try again.",
+        LinkChoice::DirectUsb => "Plug the phone in with a USB cable, then try again.",
+        LinkChoice::Auto => {
+            "Plug the phone in, or open WinDroidFS on a phone paired for Wi-Fi, then try again."
+        }
+    }
+}
+
+fn update_storage(shared: &Shared, storage: Vec<(char, String)>) {
+    if let Status::Mounted {
+        drive,
+        device_name,
+        webdav,
+        usb_speed,
+        route,
+        ..
+    } = shared.status()
+    {
+        shared.set_status(Status::Mounted {
+            drive,
+            device_name,
+            webdav,
+            usb_speed,
+            route,
+            storage,
+        });
+    }
 }
 
 /// Open the mounted drive in Explorer if there is one.

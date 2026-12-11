@@ -1,3 +1,6 @@
 // Windows resource script. The lowest-numbered ICON resource is what Explorer, the taskbar
 // and Alt+Tab show for the .exe. Compiled by build.rs with rc.exe from the Windows SDK.
 1 ICON "windroidfs.ico"
+2 ICON "windroidfs-connected.ico"
+3 ICON "windroidfs-busy.ico"
+4 ICON "windroidfs-problem.ico"

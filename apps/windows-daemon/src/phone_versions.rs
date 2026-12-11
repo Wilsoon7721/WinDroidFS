@@ -23,6 +23,11 @@ pub const RELEASES: &[Release] = &[
         name: "1.1.0",
         breaking: false,
     },
+    Release {
+        code: 3,
+        name: "1.2.0",
+        breaking: false,
+    },
 ];
 
 /// The first phone app that shows its own "Outdated version" screen when told to

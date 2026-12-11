@@ -1,3 +1,4 @@
+#[allow(clippy::manual_c_str_literals, clippy::collapsible_if)]
 mod package;
 mod setupapi;
 
@@ -167,7 +168,7 @@ impl WinUsbSwap {
             let inf = set
                 .current_inf(&node)
                 .unwrap_or_else(|| "unknown package".to_string());
-            println!("🔧 {instance_id} is already on WinUSB ({inf}); no driver change needed.");
+            log::info!("🔧 {instance_id} is already on WinUSB ({inf}); no driver change needed.");
             format!("already on WinUSB ({inf}), nothing to switch")
         } else {
             let mut current_drivers = drivers;
@@ -176,12 +177,12 @@ impl WinUsbSwap {
             if pick_winusb(&current_drivers).is_none() {
                 let (vid, pid) = parse_parent_instance_id(instance_id)
                     .ok_or_else(|| DriverError::DeviceNotFound(instance_id.to_string()))?;
-                println!(
+                log::info!(
                     "📦 No WinUSB package in driver store for {vid:04X}:{pid:04X}; generating and self-signing one..."
                 );
                 let oem_inf =
                     package::ensure_winusb_package(vid, pid, "WinDroidFS Android Device")?;
-                println!("   ...staged {oem_inf} into the Windows Driver Store.");
+                log::info!("   ...staged {oem_inf} into the Windows Driver Store.");
 
                 // Drop what's cached and re-open the device so Windows discovers the newly staged INF.
                 drop(node);
@@ -197,7 +198,7 @@ impl WinUsbSwap {
 
             let winusb = pick_winusb(&current_drivers)
                 .ok_or_else(|| DriverError::NoWinUsbPackage(instance_id.to_string()))?;
-            println!(
+            log::info!(
                 "🔧 Switching {instance_id} to WinUSB ({}) for the handshake...",
                 winusb.inf_name
             );
@@ -207,7 +208,7 @@ impl WinUsbSwap {
                 .ok_or_else(|| DriverError::DeviceNotFound(instance_id.to_string()))?;
             let pending_restart = DevInfoSet::force_install(&hardware_id, &winusb.inf_path)?;
             if pending_restart {
-                println!("   install recorded, but Windows says it needs the device to restart");
+                log::info!("   install recorded, but Windows says it needs the device to restart");
             }
 
             // Recording the driver is not applying it. Windows only switches a device over when
@@ -220,7 +221,7 @@ impl WinUsbSwap {
             // it works straight away when nothing holds the device and needs a replug when
             // something does. So say who is holding it and wait, rather than giving up.
             let blocked = match setupapi::remove_and_reenumerate(instance_id) {
-                Ok(()) => false,
+                Ok(()) | Err(DriverError::DeviceNotFound(_)) => false,
                 Err(DriverError::RemovalRefused {
                     vetoed_by,
                     veto_reason,
@@ -231,12 +232,12 @@ impl WinUsbSwap {
                     } else {
                         vetoed_by.clone()
                     };
-                    println!("   ⚠️  Windows won't restart the device yet: {veto_reason}.");
-                    println!("      Blocked by: {holder}");
+                    log::warn!("   ⚠️  Windows won't restart the device yet: {veto_reason}.");
+                    log::info!("      Blocked by: {holder}");
                     for line in likely_holders(&vetoed_by) {
-                        println!("      {line}");
+                        log::info!("      {line}");
                     }
-                    println!(
+                    log::info!(
                         "      WinUSB is installed either way; waiting up to 60s to apply it."
                     );
                     true
@@ -271,15 +272,15 @@ impl WinUsbSwap {
                 });
             }
 
-            println!("   ...confirmed: WinUSB is loaded and the composite stack is gone.");
+            log::info!("   ...confirmed: WinUSB is loaded and the composite stack is gone.");
             if let Ok((set_now, node_now)) = DevInfoSet::open(instance_id) {
                 let guids = set_now.device_interface_guids(&node_now);
                 if guids.is_empty() {
-                    println!(
+                    log::warn!(
                         "   ⚠️  no DeviceInterfaceGUIDs registered — libusb may still be refused"
                     );
                 } else {
-                    println!("   interface GUIDs: {}", guids.join(", "));
+                    log::info!("   interface GUIDs: {}", guids.join(", "));
                 }
             }
             format!("switched to WinUSB ({})", winusb.inf_name)
@@ -308,8 +309,8 @@ impl Drop for WinUsbSwap {
     fn drop(&mut self) {
         match finish_active_swap() {
             Ok(RollbackOutcome::NothingToDo) => {}
-            Ok(outcome) => println!("↩️  Restored driver for {}: {outcome}", self.instance_id),
-            Err(e) => println!(
+            Ok(outcome) => log::info!("↩️  Restored driver for {}: {outcome}", self.instance_id),
+            Err(e) => log::warn!(
                 "⚠️  Could not restore the driver for {}: {e}\n   -> Run `windows-daemon restore-drivers` as Administrator.",
                 self.instance_id
             ),
@@ -340,6 +341,19 @@ fn finish_active_swap() -> Result<RollbackOutcome, DriverError> {
 // Rollback logic
 // ===========================================================================
 
+const RESTART_GRACE: Duration = Duration::from_secs(5);
+
+fn settled_presence(instance_id: &str, grace: Duration) -> Presence {
+    let deadline = Instant::now() + grace;
+    loop {
+        let presence = setupapi::presence(instance_id);
+        if matches!(presence, Presence::Present) || Instant::now() >= deadline {
+            return presence;
+        }
+        sleep(Duration::from_millis(250));
+    }
+}
+
 fn restore(entry: &JournalEntry) -> Result<RollbackOutcome, DriverError> {
     let (set, node) = match DevInfoSet::open(&entry.instance_id) {
         Ok(found) => found,
@@ -353,7 +367,7 @@ fn restore(entry: &JournalEntry) -> Result<RollbackOutcome, DriverError> {
         return Ok(RollbackOutcome::NothingToDo);
     }
 
-    match setupapi::presence(&entry.instance_id) {
+    match settled_presence(&entry.instance_id, RESTART_GRACE) {
         // Uninstall driver and remove devnode after disconnect
         Presence::Disconnected => {
             if let Some(winusb) = pick_winusb(&drivers) {
@@ -617,11 +631,11 @@ pub fn ensure_winusb(instance_id: &str) -> Result<bool, DriverError> {
         .ok_or_else(|| DriverError::DeviceNotFound(instance_id.to_string()))?;
 
     if pick_winusb(&drivers).is_none() {
-        println!(
+        log::info!(
             "📦 No WinUSB package in driver store for accessory {vid:04X}:{pid:04X}; generating and self-signing one..."
         );
         let oem_inf = package::ensure_winusb_package(vid, pid, "WinDroidFS Android Accessory")?;
-        println!("   ...staged {oem_inf} into the Windows Driver Store.");
+        log::info!("   ...staged {oem_inf} into the Windows Driver Store.");
 
         // drop to invalidate cached drivers and discover the new INF
         drop(node);
@@ -635,7 +649,7 @@ pub fn ensure_winusb(instance_id: &str) -> Result<bool, DriverError> {
     let winusb = pick_winusb(&drivers)
         .ok_or_else(|| DriverError::NoWinUsbPackage(instance_id.to_string()))?;
 
-    println!(
+    log::info!(
         "🔧 Binding {instance_id} to WinUSB ({})...",
         winusb.inf_name
     );
@@ -651,6 +665,41 @@ pub fn ensure_winusb(instance_id: &str) -> Result<bool, DriverError> {
 
 /// The instance ID of the connected device with this VID:PID (the device itself, not one of
 /// its interfaces), e.g. `USB\VID_04E8&PID_6860\R5CY204BABT`.
+pub fn interface_classes(instance_id: &str) -> Vec<crate::android::InterfaceClass> {
+    let mut classes = Vec::new();
+    for id in std::iter::once(instance_id.to_string()).chain(setupapi::children(instance_id)) {
+        let Ok((set, node)) = DevInfoSet::open(&id) else {
+            continue;
+        };
+        for compatible in set.compatible_ids(&node) {
+            if let Some(class) = crate::android::parse_compatible_id(&compatible)
+                && !classes.contains(&class)
+            {
+                classes.push(class);
+            }
+        }
+    }
+    classes
+}
+
+pub fn describe_state(instance_id: &str) -> String {
+    let Ok((set, node)) = DevInfoSet::open(instance_id) else {
+        return format!("{instance_id} is not in Windows' device list");
+    };
+    let service = set.service(&node).unwrap_or_else(|| "no driver".into());
+    let inf = set.current_inf(&node).unwrap_or_else(|| "no INF".into());
+    let problem = match setupapi::problem_code(instance_id) {
+        Some(0) => "working".to_string(),
+        Some(code) => format!("problem code {code}"),
+        None => "not connected".to_string(),
+    };
+    let children = setupapi::children(instance_id);
+    format!(
+        "driver {service} ({inf}), {problem}, {} child devnode(s)",
+        children.len()
+    )
+}
+
 pub fn find_connected_device(vid: u16, pid: u16) -> Option<String> {
     let set = DevInfoSet::all_usb().ok()?;
     set.devices()

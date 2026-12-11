@@ -36,7 +36,7 @@ body:
     attributes:
       label: WinDroidFS version on the PC
       description: Right-click the tray icon, then About WinDroidFS.
-      placeholder: "1.1.0"
+      placeholder: "1.2.0"
     validations:
       required: true
   - type: input

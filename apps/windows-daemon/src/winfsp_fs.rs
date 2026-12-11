@@ -38,6 +38,7 @@ use crate::adb::AdbPhone;
 use crate::adb_files::{self, AdbFiles, RESTRICTED_FOLDERS};
 use crate::global_drive;
 use crate::phone::{self, MAX_READ, MAX_WRITE, PhoneClient, PhoneError, ReadChunk};
+use crate::read_cache::{self, ReadCache};
 use crate::windroid::{self as proto, ErrorCode};
 
 /// How long a directory listing is trusted. Short, because the phone's files can change while mounted (a new photo, say): a file created on the phone shows up after at most this long.
@@ -45,6 +46,8 @@ const LISTING_TTL: Duration = Duration::from_secs(3);
 
 /// How long Windows itself may cache file metadata before asking again (in milliseconds).
 const KERNEL_INFO_TIMEOUT_MS: u32 = 1000;
+
+const DISPATCHER_THREADS: u32 = 4;
 
 /// Cluster size reported to Windows. Only affects "size on disk" in file properties.
 const ALLOCATION_UNIT: u64 = 4096;
@@ -175,6 +178,7 @@ pub struct MountOptions {
 struct Storage {
     phone: PhoneClient,
     adb: Option<AdbFiles>,
+    cache: ReadCache,
 }
 
 impl Storage {
@@ -203,7 +207,21 @@ impl Storage {
         }
     }
 
+    fn read_cached(
+        &self,
+        path: &str,
+        size: u64,
+        stamp: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, PhoneError> {
+        self.cache.read(path, size, stamp, offset, buf, |at, len| {
+            self.read(path, at, len).map(|chunk| chunk.data)
+        })
+    }
+
     fn create(&self, path: &str, is_directory: bool) -> Result<proto::FileInfo, PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.create(path, is_directory),
             None => self.phone.create(path, is_directory),
@@ -216,6 +234,7 @@ impl Storage {
         offset: u64,
         data: &[u8],
     ) -> Result<(u64, proto::FileInfo), PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.write(path, offset, data),
             None => self.phone.write(path, offset, data),
@@ -223,6 +242,7 @@ impl Storage {
     }
 
     fn truncate(&self, path: &str, size: u64) -> Result<proto::FileInfo, PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.truncate(path, size),
             None => self.phone.truncate(path, size),
@@ -230,6 +250,7 @@ impl Storage {
     }
 
     fn delete(&self, path: &str) -> Result<(), PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.delete(path),
             None => self.phone.delete(path),
@@ -238,6 +259,7 @@ impl Storage {
 
     /// Through adb when either end is restricted: the phone app can't reach that end.
     fn rename(&self, from: &str, to: &str, replace_existing: bool) -> Result<(), PhoneError> {
+        self.cache.clear();
         match self.adb(from).or(self.adb(to)) {
             Some(adb) => adb.rename(from, to, replace_existing),
             None => self.phone.rename(from, to, replace_existing),
@@ -245,6 +267,7 @@ impl Storage {
     }
 
     fn set_modified(&self, path: &str, modified_ms: i64) -> Result<(), PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.set_modified(path, modified_ms),
             None => self.phone.set_modified(path, modified_ms),
@@ -277,6 +300,7 @@ pub enum DriveChoice {
 pub struct Mount {
     host: FileSystemHost<PhoneFs>,
     pub drive: char,
+    pub share: String,
     restricted: Arc<AtomicU8>,
 }
 
@@ -307,11 +331,13 @@ impl Mount {
 pub fn mount(phone: PhoneClient, options: &MountOptions) -> Result<Mount, MountError> {
     load_winfsp()?;
 
+    let share = share_name(&options.label, phone.volume_id());
     let restricted = Arc::new(AtomicU8::new(RESTRICTED_UNSEEN));
     let fs = PhoneFs {
         files: Storage {
             phone,
             adb: options.adb.clone().map(AdbFiles::new),
+            cache: ReadCache::new(),
         },
         restricted: restricted.clone(),
         mounted_ms: SystemTime::now()
@@ -340,7 +366,7 @@ pub fn mount(phone: PhoneClient, options: &MountOptions) -> Result<Mount, MountE
         .persistent_acls(false)
         .read_only_volume(options.read_only)
         .post_cleanup_when_modified_only(true);
-    params.prefix(format!(r"\{}\{}", global_drive::SERVER_NAME, options.label));
+    params.prefix(format!(r"\{}\{}", global_drive::SERVER_NAME, share));
 
     let failed = |what: &str, e: &dyn std::fmt::Display| MountError::Failed(format!("{what}: {e}"));
     let mut host: FileSystemHost<PhoneFs> =
@@ -353,14 +379,26 @@ pub fn mount(phone: PhoneClient, options: &MountOptions) -> Result<Mount, MountE
     .ok_or_else(|| MountError::Failed("every drive letter is in use".into()))?;
     host.mount(format!("{drive}:"))
         .map_err(|e| failed(&format!("couldn't mount {drive}:"), &e))?;
-    host.start()
+    host.start_with_threads(DISPATCHER_THREADS)
         .map_err(|e| failed("couldn't start the filesystem", &e))?;
 
     Ok(Mount {
         host,
         drive,
+        share,
         restricted,
     })
+}
+
+fn share_name(label: &str, volume_id: &str) -> String {
+    if volume_id.is_empty() {
+        return label.to_string();
+    }
+    let id: String = volume_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    format!("{label} {id}")
 }
 
 /// First letter not in use, searching down from Z: (where the WebDAV mount used to live, and where removable drives rarely land).
@@ -374,7 +412,24 @@ fn drive_letter_free(letter: char) -> bool {
         return false;
     }
     let used = unsafe { GetLogicalDrives() };
-    used & (1 << (letter as u8 - b'A')) == 0
+    used & (1 << (letter as u8 - b'A')) == 0 && !remembered_network_drive(letter)
+}
+
+fn remembered_network_drive(letter: char) -> bool {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW,
+    };
+    let path: Vec<u16> = format!("Network\\{letter}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    let opened =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) } == 0;
+    if opened {
+        unsafe { RegCloseKey(key) };
+    }
+    opened
 }
 
 /// Make a phone's name usable as a volume label.
@@ -405,6 +460,30 @@ pub fn volume_label(device_name: &str) -> String {
         FALLBACK_LABEL.to_string()
     } else {
         label
+    }
+}
+
+pub fn storage_label(device_name: &str, storage_label: &str) -> String {
+    let storage = volume_label(if storage_label.trim().is_empty() {
+        "Storage"
+    } else {
+        storage_label
+    });
+    let room = MAX_LABEL_LEN.saturating_sub(storage.encode_utf16().count() + 1);
+    let mut device = String::new();
+    let mut units = 0;
+    for c in volume_label(device_name).chars() {
+        units += c.len_utf16();
+        if units > room {
+            break;
+        }
+        device.push(c);
+    }
+    let device = device.trim_end();
+    if device.is_empty() {
+        storage
+    } else {
+        format!("{device} {storage}")
     }
 }
 
@@ -751,7 +830,8 @@ impl FileSystemContext for PhoneFs {
     }
 
     fn read(&self, context: &PhoneFile, buffer: &mut [u8], offset: u64) -> winfsp::Result<u32> {
-        let size = context.info().file_size;
+        let info = context.info();
+        let size = info.file_size;
         if offset >= size {
             return Err(FspError::NTSTATUS(STATUS_END_OF_FILE));
         }
@@ -766,6 +846,19 @@ impl FileSystemContext for PhoneFs {
 
         // One phone request carries at most MAX_READ, so fill bigger reads in pieces.
         let want = buffer.len().min((size - offset) as usize);
+        if (want as u64) < read_cache::BLOCK {
+            let n = self
+                .files
+                .read_cached(
+                    &path,
+                    size,
+                    info.last_write_time,
+                    offset,
+                    &mut buffer[..want],
+                )
+                .map_err(nt_error)?;
+            return Ok(n as u32);
+        }
         let mut filled = 0;
         while filled < want {
             let len = (want - filled).min(MAX_READ as usize) as u32;
@@ -1426,6 +1519,29 @@ mod tests {
 
         mount.unmount();
         let _ = fs::remove_dir_all(&backing);
+    }
+
+    #[test]
+    fn names_extra_storage_after_the_phone() {
+        assert_eq!(
+            storage_label("Wilson's S25+", "SD card"),
+            "Wilson's S25+ SD card"
+        );
+        assert_eq!(storage_label("", "SD card"), "Android SD card");
+        assert_eq!(storage_label("Pixel", " "), "Pixel Storage");
+        let long = storage_label("A phone with a really long name indeed", "SanDisk SD card");
+        assert!(long.ends_with(" SanDisk SD card"), "{long}");
+        assert!(long.encode_utf16().count() <= MAX_LABEL_LEN, "{long}");
+    }
+
+    #[test]
+    fn gives_each_volume_its_own_share() {
+        assert_eq!(share_name("Pixel", ""), "Pixel");
+        assert_eq!(
+            share_name("Pixel SD card", "1234-ABCD"),
+            "Pixel SD card 1234-ABCD"
+        );
+        assert_eq!(share_name("Pixel SD card", "a\\b/c"), "Pixel SD card abc");
     }
 
     #[test]

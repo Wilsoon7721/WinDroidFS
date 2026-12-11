@@ -24,9 +24,7 @@ fn find_adb() -> Option<PathBuf> {
         .iter()
         .filter_map(std::env::var_os)
         .map(PathBuf::from)
-        .chain(
-            std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Android").join("Sdk")),
-        )
+        .chain(crate::folders::local_app_data().map(|l| l.join("Android").join("Sdk")))
         .map(|sdk| sdk.join("platform-tools"));
     on_path
         .into_iter()
@@ -61,6 +59,29 @@ pub fn phone() -> Option<AdbPhone> {
     let exe = find_adb()?;
     let serial = first_ready(&run(&exe, &["devices"])?)?;
     Some(AdbPhone { exe, serial })
+}
+
+const SERVER_PORT: u16 = 5037;
+
+pub fn server_running() -> bool {
+    TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, SERVER_PORT)),
+        Duration::from_millis(200),
+    )
+    .is_ok()
+}
+
+pub fn phone_without_holding_it() -> Option<AdbPhone> {
+    let exe = find_adb()?;
+    let was_running = server_running();
+    let serial = run(&exe, &["devices"]).and_then(|devices| first_ready(&devices));
+    if serial.is_none() && !was_running {
+        let _ = run(&exe, &["kill-server"]);
+    }
+    Some(AdbPhone {
+        exe,
+        serial: serial?,
+    })
 }
 
 /// An `adb forward` from a free local port to the phone app. Removed when dropped.

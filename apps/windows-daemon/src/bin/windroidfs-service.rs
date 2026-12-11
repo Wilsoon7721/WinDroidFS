@@ -8,11 +8,12 @@ use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{
     INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
-use windroidfs::android::{ANDROID_VIDS, is_aoa_identity, is_normal_android_identity};
+use windroidfs::android::{is_aoa_identity, recognise, restorable_vids};
 use windroidfs::driver::{self, WinUsbSwap, parse_parent_instance_id};
 use windroidfs::global_drive;
 use windroidfs::ipc::transport::{Connection, accept_one};
 use windroidfs::ipc::{Request, Response};
+use windroidfs::logging;
 
 const SERVICE_NAME: &str = "WinDroidFSDriver";
 const SERVICE_DISPLAY: &str = "WinDroidFS Driver Service";
@@ -20,7 +21,10 @@ const SERVICE_DISPLAY: &str = "WinDroidFS Driver Service";
 fn main() {
     let command = std::env::args().nth(1);
     match command.as_deref() {
-        Some("run") => run_foreground(),
+        Some("run") => {
+            start_logging(true);
+            run_foreground()
+        }
         Some("install") => report(manage::install()),
         Some("uninstall") => report(manage::uninstall()),
         Some("start") => report(manage::start()),
@@ -30,6 +34,7 @@ fn main() {
         }
         // No argument: the Service Control Manager launched us.
         None => {
+            start_logging(false);
             if let Err(e) = service_entry::run() {
                 eprintln!("Service failed to start: {e}");
             }
@@ -80,9 +85,14 @@ impl ServiceState {
                 }
                 // Finish any previous swap first, so we never hold two at once.
                 self.active_swap = None;
+                let before = driver::describe_state(&instance_id);
                 match WinUsbSwap::begin(&instance_id) {
                     Ok(swap) => {
-                        let detail = format!("{instance_id} {}", swap.detail());
+                        let detail = format!(
+                            "{instance_id} {}; before: {before}; after: {}",
+                            swap.detail(),
+                            driver::describe_state(&instance_id)
+                        );
                         self.active_swap = Some(swap);
                         Response::Ok { detail }
                     }
@@ -135,7 +145,7 @@ impl ServiceState {
             }
 
             Request::RestoreAll => {
-                match driver::restore_android_drivers(ANDROID_VIDS, is_aoa_identity) {
+                match driver::restore_android_drivers(&restorable_vids(), is_aoa_identity) {
                     Ok(list) if list.is_empty() => Response::Ok {
                         detail: "nothing to restore".into(),
                     },
@@ -262,7 +272,7 @@ fn require_identity(instance_id: &str, expected: Identity) -> Result<(), String>
         return Err(format!("{instance_id} is not a recognizable USB device id"));
     };
     let allowed = match expected {
-        Identity::Normal => is_normal_android_identity(vid, pid),
+        Identity::Normal => recognise(vid, pid, &driver::interface_classes(instance_id)).is_some(),
         Identity::Accessory => is_aoa_identity(vid, pid),
     };
     if allowed {
@@ -341,10 +351,18 @@ fn run_foreground() {
     serve(|| false);
 }
 
+fn start_logging(console: bool) {
+    logging::init(console);
+    logging::start_service_log();
+    log::info!(
+        "WinDroidFS service {} started on {}.",
+        env!("CARGO_PKG_VERSION"),
+        logging::windows_version()
+    );
+}
+
 fn log(message: &str) {
-    // Foreground: stderr. As a Windows service there's no console; this is where a future
-    // version would write to the Windows event log.
-    eprintln!("[windroidfs-service] {message}");
+    log::info!("{message}");
 }
 
 // ===========================================================================
@@ -557,7 +575,7 @@ fn report_restore() -> String {
         return "Skipped driver restore (not elevated).".into();
     }
     let _ = driver::recover_from_journal();
-    match driver::restore_android_drivers(ANDROID_VIDS, is_aoa_identity) {
+    match driver::restore_android_drivers(&restorable_vids(), is_aoa_identity) {
         Ok(list) if list.is_empty() => "No drivers needed restoring.".into(),
         Ok(list) => format!("Restored {} device(s).", list.len()),
         Err(e) => format!("Driver restore failed: {e}"),

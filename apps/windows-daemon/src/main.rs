@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use rusb::UsbContext;
-use windroidfs::android::{is_aoa_identity, is_normal_android_identity};
+use windroidfs::android::is_aoa_identity;
 use windroidfs::ipc::transport::{self, send};
 use windroidfs::ipc::{Request, Response};
 use windroidfs::phone::{MAX_READ, MAX_WRITE, PhoneClient, PhoneError};
@@ -99,7 +99,7 @@ fn wait_for_phone_to_return(stop: &Stop) -> rusb::Result<bool> {
         for device in context.devices()?.iter() {
             let desc = device.device_descriptor()?;
             let (vid, pid) = (desc.vendor_id(), desc.product_id());
-            if is_normal_android_identity(vid, pid) || is_aoa_identity(vid, pid) {
+            if is_aoa_identity(vid, pid) || session::recognise_device(&device, vid, pid).is_some() {
                 return Ok(true);
             }
         }

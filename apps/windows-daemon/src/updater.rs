@@ -205,7 +205,7 @@ fn get(url: &str, accept: &str) -> io::Result<Vec<u8>> {
         let connection = open(WinHttpConnect(
             session.0,
             wide(host).as_ptr(),
-            INTERNET_DEFAULT_HTTPS_PORT as u16,
+            INTERNET_DEFAULT_HTTPS_PORT,
             0,
         ))?;
         let request = open(WinHttpOpenRequest(

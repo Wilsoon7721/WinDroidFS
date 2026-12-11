@@ -476,6 +476,7 @@ class LinkService : Service() {
                             onFileChanged = { file ->
                                 MediaScannerConnection.scanFile(applicationContext, arrayOf(file.path), null, null)
                             },
+                            extraVolumes = { StorageVolumes.extra(applicationContext) },
                         )
                         server = fileServer
                         pcFound()
