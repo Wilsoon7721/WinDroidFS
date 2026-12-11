@@ -13,6 +13,7 @@ use windroidfs::driver::{self, WinUsbSwap, parse_parent_instance_id};
 use windroidfs::global_drive;
 use windroidfs::ipc::transport::{Connection, accept_one};
 use windroidfs::ipc::{Request, Response};
+use windroidfs::logging;
 
 const SERVICE_NAME: &str = "WinDroidFSDriver";
 const SERVICE_DISPLAY: &str = "WinDroidFS Driver Service";
@@ -20,7 +21,10 @@ const SERVICE_DISPLAY: &str = "WinDroidFS Driver Service";
 fn main() {
     let command = std::env::args().nth(1);
     match command.as_deref() {
-        Some("run") => run_foreground(),
+        Some("run") => {
+            start_logging(true);
+            run_foreground()
+        }
         Some("install") => report(manage::install()),
         Some("uninstall") => report(manage::uninstall()),
         Some("start") => report(manage::start()),
@@ -30,6 +34,7 @@ fn main() {
         }
         // No argument: the Service Control Manager launched us.
         None => {
+            start_logging(false);
             if let Err(e) = service_entry::run() {
                 eprintln!("Service failed to start: {e}");
             }
@@ -346,10 +351,18 @@ fn run_foreground() {
     serve(|| false);
 }
 
+fn start_logging(console: bool) {
+    logging::init(console);
+    logging::start_service_log();
+    log::info!(
+        "WinDroidFS service {} started on {}.",
+        env!("CARGO_PKG_VERSION"),
+        logging::windows_version()
+    );
+}
+
 fn log(message: &str) {
-    // Foreground: stderr. As a Windows service there's no console; this is where a future
-    // version would write to the Windows event log.
-    eprintln!("[windroidfs-service] {message}");
+    log::info!("{message}");
 }
 
 // ===========================================================================

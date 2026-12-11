@@ -312,7 +312,7 @@ impl DevInfoSet {
         // does. Best-effort: the driver is already installed, and a failure here is worth a
         // warning rather than undoing the swap.
         if let Err(e) = self.restart_device(node) {
-            println!("⚠️  Could not restart the device after the driver change: {e}");
+            log::warn!("⚠️  Could not restart the device after the driver change: {e}");
         }
         Ok(())
     }

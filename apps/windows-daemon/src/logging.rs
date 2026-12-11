@@ -60,6 +60,10 @@ pub fn windows_version() -> String {
 }
 const LOG_NAME: &str = "windroidfs.log";
 const OLD_LOG_NAME: &str = "windroidfs.old.log";
+const SERVICE_LOG_NAME: &str = "windroidfs-service.log";
+const OLD_SERVICE_LOG_NAME: &str = "windroidfs-service.old.log";
+
+static SERVICE_LOG: AtomicBool = AtomicBool::new(false);
 
 struct Logger {
     console: AtomicBool,
@@ -86,6 +90,16 @@ pub fn set_file_logging(enabled: bool) {
     *file = if enabled { open_log() } else { None };
 }
 
+pub fn service_log_dir() -> PathBuf {
+    let data = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
+    PathBuf::from(data).join("WinDroidFS")
+}
+
+pub fn start_service_log() {
+    SERVICE_LOG.store(true, Ordering::SeqCst);
+    set_file_logging(true);
+}
+
 /// The folder the log file is in - used for "Open log folder"
 pub fn log_dir() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
@@ -94,12 +108,16 @@ pub fn log_dir() -> Option<PathBuf> {
 
 /// Open the log for appending - first moving it aside if it's already full
 fn open_log() -> Option<(File, u64)> {
-    let dir = log_dir()?;
+    let (dir, name, old_name) = if SERVICE_LOG.load(Ordering::SeqCst) {
+        (service_log_dir(), SERVICE_LOG_NAME, OLD_SERVICE_LOG_NAME)
+    } else {
+        (log_dir()?, LOG_NAME, OLD_LOG_NAME)
+    };
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(LOG_NAME);
+    let path = dir.join(name);
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     if size >= MAX_LOG_SIZE {
-        let _ = std::fs::rename(&path, dir.join(OLD_LOG_NAME));
+        let _ = std::fs::rename(&path, dir.join(old_name));
     }
     let file = OpenOptions::new()
         .create(true)
