@@ -21,7 +21,8 @@ use crate::windroid::{
 
 /// How long to wait for the phone to answer a request
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const NETWORK_REPLY_TIMEOUT: Duration = Duration::from_secs(45);
+const NETWORK_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// After this long with no requests, the link thread pings the phone to check it's still there
 const HEARTBEAT_AFTER: Duration = Duration::from_secs(3);
@@ -86,6 +87,7 @@ struct UsbJob {
 pub struct PhoneClient {
     tx: mpsc::Sender<UsbJob>,
     speed: UsbSpeed,
+    reply_timeout: Duration,
     alive: Arc<AtomicBool>,
     closed_by_phone: Arc<AtomicBool>,
 }
@@ -101,7 +103,7 @@ impl PhoneClient {
             out_ep,
             in_ep,
         };
-        Self::spawn(Box::new(usb), speed)
+        Self::spawn(Box::new(usb), speed, false)
     }
 
     /// The same, over a socket to the phone (USB tethering). The link speed isn't known.
@@ -111,19 +113,26 @@ impl PhoneClient {
         Ok(Self::spawn(
             Box::new(Tcp(Guarded::new(stream))),
             UsbSpeed::Unknown,
+            true,
         ))
     }
 
     /// The same, over Wi-Fi with the TLS handshake already done (see `wifi::connect`).
     pub fn over_tls(stream: crate::wifi::TlsStream) -> Self {
-        Self::spawn(Box::new(Tls(stream)), UsbSpeed::Unknown)
+        Self::spawn(Box::new(Tls(stream)), UsbSpeed::Unknown, true)
     }
 
-    fn spawn(transport: Box<dyn Transport>, speed: UsbSpeed) -> Self {
+    fn spawn(transport: Box<dyn Transport>, speed: UsbSpeed, network: bool) -> Self {
         let (tx, rx) = mpsc::channel::<UsbJob>();
         let alive = Arc::new(AtomicBool::new(true));
+        let (reply_timeout, heartbeat_timeout) = if network {
+            (NETWORK_REPLY_TIMEOUT, NETWORK_HEARTBEAT_TIMEOUT)
+        } else {
+            (REPLY_TIMEOUT, HEARTBEAT_TIMEOUT)
+        };
         let link = Link {
             speed,
+            heartbeat_timeout,
             transport,
             inbox: Vec::new(),
             scratch: vec![0u8; READ_CHUNK],
@@ -138,6 +147,7 @@ impl PhoneClient {
         PhoneClient {
             tx,
             speed,
+            reply_timeout,
             alive,
             closed_by_phone,
         }
@@ -165,7 +175,7 @@ impl PhoneClient {
 
     /// Send one request and wait for its reply
     fn call(&self, payload: Payload) -> Result<Payload, PhoneError> {
-        self.call_within(payload, REPLY_TIMEOUT)
+        self.call_within(payload, self.reply_timeout)
     }
 
     /// One request and its reply, for exchanges with no method of their own (pairing by code).
@@ -527,6 +537,7 @@ impl Transport for Tcp {
 /// The open link plus the state that has to survive between requests
 struct Link {
     speed: UsbSpeed,
+    heartbeat_timeout: Duration,
     transport: Box<dyn Transport>,
     /// Bytes read from the phone that don't yet make up a whole frame. Kept across requests.
     inbox: Vec<u8>,
@@ -630,7 +641,7 @@ fn describe(payload: &Payload) -> String {
 impl Link {
     fn healthy(&mut self) -> bool {
         matches!(
-            self.exchange(Payload::Ping(ping(self.speed)), HEARTBEAT_TIMEOUT),
+            self.exchange(Payload::Ping(ping(self.speed)), self.heartbeat_timeout),
             Ok(Payload::Pong(_))
         )
     }
@@ -661,7 +672,7 @@ fn exchange(
     timeout: Duration,
 ) -> Result<Payload, PhoneError> {
     let framed = frame::encode(&request.encode_to_vec());
-    transport.send(&framed, WRITE_TIMEOUT.min(timeout))?;
+    transport.send(&framed, timeout)?;
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -736,6 +747,7 @@ impl PhoneClient {
         PhoneClient {
             tx,
             speed: UsbSpeed::Unknown,
+            reply_timeout: REPLY_TIMEOUT,
             alive: Arc::new(AtomicBool::new(true)),
             closed_by_phone: Arc::new(AtomicBool::new(false)),
         }
