@@ -15,7 +15,7 @@ use crate::driver;
 use crate::global_drive;
 use crate::ipc::transport::send;
 use crate::ipc::{Request, Response};
-use crate::phone::PhoneClient;
+use crate::phone::{PhoneClient, PhoneError};
 use crate::phone_versions::{self, Verdict};
 use crate::windroid::Pong;
 use crate::{adb, tether, webdav, wifi, winfsp_fs};
@@ -35,6 +35,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FIND_PHONE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Windows sometimes refuses a driver swap while the phone is still settling after re-enumerating.
 const SWAP_ATTEMPTS: u32 = 3;
+const STORAGE_CHECK_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -119,6 +120,13 @@ pub enum Event {
         /// How fast the USB link is - see [`speed_advice`].
         usb_speed: UsbSpeed,
         route: Route,
+    },
+    StorageMounted {
+        drive: char,
+        name: String,
+    },
+    StorageUnmounted {
+        drive: char,
     },
 }
 
@@ -815,7 +823,7 @@ fn serve(
                     );
                 }
                 log::info!("💽 \"{label}\" is mounted at {}:\\.", mount.drive);
-                global_drive::label_in_explorer(label);
+                global_drive::label_in_explorer(&mount.share, label);
                 let published = publish_drive(mount.drive);
                 on_event(Event::Mounted {
                     drive: mount.drive,
@@ -824,11 +832,15 @@ fn serve(
                     usb_speed: phone.usb_speed(),
                     route,
                 });
+                let mut storage = ExtraStorage::new(&phone, device_name, options);
+                storage.sync(on_event);
                 let ended = wait_while_mounted(&phone, stop, || {
                     if mount.take_restricted_hit() {
                         on_event(Event::RestrictedFolder);
                     }
+                    storage.tick(on_event);
                 });
+                storage.unmount_all(on_event);
                 log::info!("Unmounting {}:...", mount.drive);
                 if published {
                     unpublish_drive(mount.drive);
@@ -851,6 +863,126 @@ fn serve(
     mount_webdav(phone, device_name, route, options.drive, stop, on_event)
 }
 
+struct ExtraDrive {
+    id: String,
+    mount: winfsp_fs::Mount,
+    published: bool,
+}
+
+struct ExtraStorage<'a> {
+    phone: &'a PhoneClient,
+    device_name: &'a str,
+    options: &'a Options,
+    drives: Vec<ExtraDrive>,
+    failed: Vec<String>,
+    supported: bool,
+    next_check: Instant,
+}
+
+impl<'a> ExtraStorage<'a> {
+    fn new(phone: &'a PhoneClient, device_name: &'a str, options: &'a Options) -> Self {
+        ExtraStorage {
+            phone,
+            device_name,
+            options,
+            drives: Vec::new(),
+            failed: Vec::new(),
+            supported: true,
+            next_check: Instant::now(),
+        }
+    }
+
+    fn tick(&mut self, on_event: &dyn Fn(Event)) {
+        if self.supported && Instant::now() >= self.next_check {
+            self.sync(on_event);
+        }
+    }
+
+    fn sync(&mut self, on_event: &dyn Fn(Event)) {
+        self.next_check = Instant::now() + STORAGE_CHECK_EVERY;
+        let volumes = match self.phone.storage_volumes() {
+            Ok(volumes) => volumes,
+            Err(PhoneError::UnexpectedReply) => {
+                self.supported = false;
+                return;
+            }
+            Err(e) => {
+                log::debug!("Couldn't list the phone's storage: {e}");
+                return;
+            }
+        };
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.drives)
+            .into_iter()
+            .partition(|drive| volumes.iter().any(|v| v.id == drive.id));
+        self.drives = kept;
+        for drive in gone {
+            log::info!(
+                "📤 The phone's storage at {}: went away.",
+                drive.mount.drive
+            );
+            unmount_extra(drive, on_event);
+        }
+        self.failed.retain(|id| volumes.iter().any(|v| v.id == *id));
+
+        for volume in volumes {
+            let known =
+                self.drives.iter().any(|d| d.id == volume.id) || self.failed.contains(&volume.id);
+            if volume.id.is_empty() || known {
+                continue;
+            }
+            let name = if volume.label.trim().is_empty() {
+                "Storage".to_string()
+            } else {
+                volume.label.clone()
+            };
+            let mount_options = winfsp_fs::MountOptions {
+                label: winfsp_fs::storage_label(self.device_name, &name),
+                drive: DriveChoice::Auto,
+                read_only: self.options.read_only,
+                hide_dotfiles: self.options.hide_dotfiles,
+                adb: None,
+            };
+            match winfsp_fs::mount(self.phone.on_volume(&volume.id), &mount_options) {
+                Ok(mount) => {
+                    let label = &mount_options.label;
+                    log::info!("💽 \"{label}\" is mounted at {}:\\.", mount.drive);
+                    global_drive::label_in_explorer(&mount.share, label);
+                    let published = publish_drive(mount.drive);
+                    on_event(Event::StorageMounted {
+                        drive: mount.drive,
+                        name,
+                    });
+                    self.drives.push(ExtraDrive {
+                        id: volume.id,
+                        mount,
+                        published,
+                    });
+                }
+                Err(e) => {
+                    log::warn!("⚠️  Couldn't mount the phone's {name} ({e}).");
+                    self.failed.push(volume.id);
+                }
+            }
+        }
+    }
+
+    fn unmount_all(&mut self, on_event: &dyn Fn(Event)) {
+        for drive in self.drives.drain(..) {
+            unmount_extra(drive, on_event);
+        }
+    }
+}
+
+fn unmount_extra(drive: ExtraDrive, on_event: &dyn Fn(Event)) {
+    let letter = drive.mount.drive;
+    log::info!("Unmounting {letter}:...");
+    if drive.published {
+        unpublish_drive(letter);
+    }
+    drive.mount.unmount();
+    on_event(Event::StorageUnmounted { drive: letter });
+}
+
 /// If this side ended the connection, tell the phone, so its app shows it as ended at once.
 fn say_goodbye(phone: &PhoneClient, ended: &Ended) {
     if let Ended::Stopped = ended {
@@ -859,7 +991,7 @@ fn say_goodbye(phone: &PhoneClient, ended: &Ended) {
 }
 
 /// Block until a stop is requested or the phone goes away, and say which. `tick` runs every quarter second meanwhile.
-fn wait_while_mounted(phone: &PhoneClient, stop: &Stop, tick: impl Fn()) -> Ended {
+fn wait_while_mounted(phone: &PhoneClient, stop: &Stop, mut tick: impl FnMut()) -> Ended {
     while phone.is_connected() {
         tick();
         if stop.sleep(Duration::from_millis(250)) {

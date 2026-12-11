@@ -300,6 +300,7 @@ pub enum DriveChoice {
 pub struct Mount {
     host: FileSystemHost<PhoneFs>,
     pub drive: char,
+    pub share: String,
     restricted: Arc<AtomicU8>,
 }
 
@@ -330,6 +331,7 @@ impl Mount {
 pub fn mount(phone: PhoneClient, options: &MountOptions) -> Result<Mount, MountError> {
     load_winfsp()?;
 
+    let share = share_name(&options.label, phone.volume_id());
     let restricted = Arc::new(AtomicU8::new(RESTRICTED_UNSEEN));
     let fs = PhoneFs {
         files: Storage {
@@ -364,7 +366,7 @@ pub fn mount(phone: PhoneClient, options: &MountOptions) -> Result<Mount, MountE
         .persistent_acls(false)
         .read_only_volume(options.read_only)
         .post_cleanup_when_modified_only(true);
-    params.prefix(format!(r"\{}\{}", global_drive::SERVER_NAME, options.label));
+    params.prefix(format!(r"\{}\{}", global_drive::SERVER_NAME, share));
 
     let failed = |what: &str, e: &dyn std::fmt::Display| MountError::Failed(format!("{what}: {e}"));
     let mut host: FileSystemHost<PhoneFs> =
@@ -383,8 +385,20 @@ pub fn mount(phone: PhoneClient, options: &MountOptions) -> Result<Mount, MountE
     Ok(Mount {
         host,
         drive,
+        share,
         restricted,
     })
+}
+
+fn share_name(label: &str, volume_id: &str) -> String {
+    if volume_id.is_empty() {
+        return label.to_string();
+    }
+    let id: String = volume_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    format!("{label} {id}")
 }
 
 /// First letter not in use, searching down from Z: (where the WebDAV mount used to live, and where removable drives rarely land).
@@ -429,6 +443,30 @@ pub fn volume_label(device_name: &str) -> String {
         FALLBACK_LABEL.to_string()
     } else {
         label
+    }
+}
+
+pub fn storage_label(device_name: &str, storage_label: &str) -> String {
+    let storage = volume_label(if storage_label.trim().is_empty() {
+        "Storage"
+    } else {
+        storage_label
+    });
+    let room = MAX_LABEL_LEN.saturating_sub(storage.encode_utf16().count() + 1);
+    let mut device = String::new();
+    let mut units = 0;
+    for c in volume_label(device_name).chars() {
+        units += c.len_utf16();
+        if units > room {
+            break;
+        }
+        device.push(c);
+    }
+    let device = device.trim_end();
+    if device.is_empty() {
+        storage
+    } else {
+        format!("{device} {storage}")
     }
 }
 
@@ -1464,6 +1502,29 @@ mod tests {
 
         mount.unmount();
         let _ = fs::remove_dir_all(&backing);
+    }
+
+    #[test]
+    fn names_extra_storage_after_the_phone() {
+        assert_eq!(
+            storage_label("Wilson's S25+", "SD card"),
+            "Wilson's S25+ SD card"
+        );
+        assert_eq!(storage_label("", "SD card"), "Android SD card");
+        assert_eq!(storage_label("Pixel", " "), "Pixel Storage");
+        let long = storage_label("A phone with a really long name indeed", "SanDisk SD card");
+        assert!(long.ends_with(" SanDisk SD card"), "{long}");
+        assert!(long.encode_utf16().count() <= MAX_LABEL_LEN, "{long}");
+    }
+
+    #[test]
+    fn gives_each_volume_its_own_share() {
+        assert_eq!(share_name("Pixel", ""), "Pixel");
+        assert_eq!(
+            share_name("Pixel SD card", "1234-ABCD"),
+            "Pixel SD card 1234-ABCD"
+        );
+        assert_eq!(share_name("Pixel SD card", "a\\b/c"), "Pixel SD card abc");
     }
 
     #[test]

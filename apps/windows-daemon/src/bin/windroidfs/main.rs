@@ -94,6 +94,7 @@ enum Status {
         webdav: bool,
         usb_speed: UsbSpeed,
         route: Route,
+        storage: Vec<(char, String)>,
     },
     /// The last connection ended or failed; waiting for the phone to be unplugged before trying again (see `supervise`).
     Ended(String),
@@ -116,18 +117,23 @@ impl Status {
                 webdav,
                 usb_speed,
                 route,
+                storage,
             } => {
                 let name = if device_name.is_empty() {
                     "Phone"
                 } else {
                     device_name.as_str()
                 };
+                let extra: String = storage
+                    .iter()
+                    .map(|(drive, what)| format!(", {what} at {drive}:"))
+                    .collect();
                 let via = if *webdav { ", WebDAV" } else { "" };
                 let link = match route {
                     Route::DirectUsb => session::speed_name(*usb_speed),
                     other => other.name(),
                 };
-                format!("{name} is mounted at {drive}: ({link}{via})")
+                format!("{name} is mounted at {drive}: ({link}{via}){extra}")
             }
             Status::Ended(why) => why.clone(),
         }
@@ -398,6 +404,24 @@ fn supervise(shared: &Shared) {
                 required,
                 phone_shows_it,
             ),
+            Event::StorageMounted { drive, name } => {
+                if let Status::Mounted { mut storage, .. } = shared.status() {
+                    if announce_mount {
+                        notify::show(
+                            &format!("The phone's {name} is connected"),
+                            &format!("Mounted at {drive}:."),
+                        );
+                    }
+                    storage.push((drive, name));
+                    update_storage(shared, storage);
+                }
+            }
+            Event::StorageUnmounted { drive } => {
+                if let Status::Mounted { mut storage, .. } = shared.status() {
+                    storage.retain(|(letter, _)| *letter != drive);
+                    update_storage(shared, storage);
+                }
+            }
             Event::PhoneNewer => {
                 let _ = shared.update_checks.send(updates::Check::PhoneNewer);
             }
@@ -425,6 +449,7 @@ fn supervise(shared: &Shared) {
                     webdav,
                     usb_speed,
                     route,
+                    storage: Vec::new(),
                 });
                 warn_if_slow(shared, usb_speed);
                 if open_when_mounted {
@@ -964,6 +989,27 @@ fn nothing_found_hint(link: LinkChoice) -> &'static str {
         LinkChoice::Auto => {
             "Plug the phone in, or open WinDroidFS on a phone paired for Wi-Fi, then try again."
         }
+    }
+}
+
+fn update_storage(shared: &Shared, storage: Vec<(char, String)>) {
+    if let Status::Mounted {
+        drive,
+        device_name,
+        webdav,
+        usb_speed,
+        route,
+        ..
+    } = shared.status()
+    {
+        shared.set_status(Status::Mounted {
+            drive,
+            device_name,
+            webdav,
+            usb_speed,
+            route,
+            storage,
+        });
     }
 }
 

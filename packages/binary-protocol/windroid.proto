@@ -47,7 +47,25 @@ message Packet {
     PairConfirm pair_confirm = 27;
     PairResult pair_result = 28;
     UpdateNotice update_notice = 29;
+    StorageVolumesRequest storage_request = 30;
+    StorageVolumesResponse storage_response = 31;
   }
+
+  string volume_id = 32;
+}
+
+message StorageVolumesRequest {}
+
+message StorageVolumesResponse {
+  repeated StorageVolume volumes = 1;
+}
+
+message StorageVolume {
+  string id = 1;
+  string label = 2;
+  bool removable = 3;
+  int64 total_bytes = 4;
+  int64 free_bytes = 5;
 }
 
 message UpdateNotice {

@@ -87,10 +87,10 @@ pub fn filesystem_name(target: &str) -> Option<String> {
 }
 
 /// Show network drive as a `label` in Explorer
-pub fn label_in_explorer(label: &str) {
+pub fn label_in_explorer(share: &str, label: &str) {
     let key = format!(
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##{SERVER_NAME}#{}",
-        label.replace('\\', "#")
+        share.replace('\\', "#")
     );
     let (key, name, value) = (wide(&key), wide("_LabelFromReg"), wide(label));
     let status = unsafe {

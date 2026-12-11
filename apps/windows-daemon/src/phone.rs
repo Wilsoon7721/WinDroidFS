@@ -15,8 +15,8 @@ use crate::windroid::packet::Payload;
 use crate::windroid::{
     CreateRequest, DeleteRequest, DirectoryRequest, ErrorCode, FileInfo, FileReadRequest,
     FlushRequest, Goodbye, OperationResponse, Packet, PairRequest, PairResponse, Ping, Pong,
-    RenameRequest, SetTimesRequest, StatRequest, TruncateRequest, UpdateNotice, UsbSpeed,
-    VolumeInfoRequest, WriteRequest,
+    RenameRequest, SetTimesRequest, StatRequest, StorageVolume, StorageVolumesRequest,
+    TruncateRequest, UpdateNotice, UsbSpeed, VolumeInfoRequest, WriteRequest,
 };
 
 /// How long to wait for the phone to answer a request
@@ -78,6 +78,7 @@ pub struct VolumeInfo {
 
 struct UsbJob {
     payload: Payload,
+    volume: Arc<str>,
     // How long to wait for the phone to reply
     timeout: Duration,
     reply: mpsc::SyncSender<Result<Payload, PhoneError>>,
@@ -90,6 +91,7 @@ pub struct PhoneClient {
     reply_timeout: Duration,
     alive: Arc<AtomicBool>,
     closed_by_phone: Arc<AtomicBool>,
+    volume: Arc<str>,
 }
 
 impl PhoneClient {
@@ -150,7 +152,19 @@ impl PhoneClient {
             reply_timeout,
             alive,
             closed_by_phone,
+            volume: Arc::from(""),
         }
+    }
+
+    pub fn on_volume(&self, id: &str) -> PhoneClient {
+        PhoneClient {
+            volume: Arc::from(id),
+            ..self.clone()
+        }
+    }
+
+    pub fn volume_id(&self) -> &str {
+        &self.volume
     }
 
     // Tell the phone this PC is disconnecting so it ends the link
@@ -196,6 +210,7 @@ impl PhoneClient {
         self.tx
             .send(UsbJob {
                 payload,
+                volume: self.volume.clone(),
                 timeout,
                 reply: reply_tx,
             })
@@ -273,6 +288,13 @@ impl PhoneClient {
             total_bytes: resp.total_bytes.max(0) as u64,
             free_bytes: resp.free_bytes.max(0) as u64,
         })
+    }
+
+    pub fn storage_volumes(&self) -> Result<Vec<StorageVolume>, PhoneError> {
+        match self.call(Payload::StorageRequest(StorageVolumesRequest {}))? {
+            Payload::StorageResponse(resp) => Ok(resp.volumes),
+            _ => Ok(Vec::new()),
+        }
     }
 
     /// Send a write-type request and unwrap its `OperationResponse`
@@ -567,7 +589,7 @@ fn link_thread(
 
         let what = describe(&job.payload);
         let started = Instant::now();
-        let result = link.exchange(job.payload, job.timeout);
+        let result = link.exchange(job.payload, &job.volume, job.timeout);
         established |= result.is_ok();
         let link_failed = match &result {
             Err(PhoneError::Disconnected) => true,
@@ -630,6 +652,7 @@ fn describe(payload: &Payload) -> String {
         Payload::SetTimesRequest(r) => format!("timestamp of {}", r.path),
         Payload::FlushRequest(r) => format!("sync of {}", r.path),
         Payload::VolumeRequest(_) => "free-space check".into(),
+        Payload::StorageRequest(_) => "storage list".into(),
         Payload::Goodbye(_) => "goodbye".into(),
         Payload::UpdateNotice(_) => "update notice".into(),
         _ => "request".into(),
@@ -639,17 +662,23 @@ fn describe(payload: &Payload) -> String {
 impl Link {
     fn healthy(&mut self) -> bool {
         matches!(
-            self.exchange(Payload::Ping(ping(self.speed)), self.heartbeat_timeout),
+            self.exchange(Payload::Ping(ping(self.speed)), "", self.heartbeat_timeout),
             Ok(Payload::Pong(_))
         )
     }
 
     /// Send one request and wait up to `timeout` for the reply carrying its `request_id`
-    fn exchange(&mut self, payload: Payload, timeout: Duration) -> Result<Payload, PhoneError> {
+    fn exchange(
+        &mut self,
+        payload: Payload,
+        volume: &str,
+        timeout: Duration,
+    ) -> Result<Payload, PhoneError> {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let request = Packet {
             request_id: self.next_id,
             payload: Some(payload),
+            volume_id: volume.to_string(),
         };
         exchange(
             self.transport.as_mut(),
@@ -736,10 +765,31 @@ fn tcp_error(e: io::Error) -> PhoneError {
 impl PhoneClient {
     /// A client answered from a local folder instead of a phone, mirroring the phone's FileServer.kt. Lets the filesystem layers be tested for real without a device.
     pub fn local(root: std::path::PathBuf) -> Self {
+        Self::local_with_volumes(root, Vec::new())
+    }
+
+    pub fn local_with_volumes(
+        root: std::path::PathBuf,
+        volumes: Vec<(StorageVolume, std::path::PathBuf)>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<UsbJob>();
         thread::spawn(move || {
             while let Ok(job) = rx.recv() {
-                let _ = job.reply.send(Ok(local::answer(&root, job.payload)));
+                let reply = match job.payload {
+                    Payload::StorageRequest(_) => {
+                        Payload::StorageResponse(crate::windroid::StorageVolumesResponse {
+                            volumes: volumes.iter().map(|(v, _)| v.clone()).collect(),
+                        })
+                    }
+                    payload => {
+                        let root = volumes
+                            .iter()
+                            .find(|(v, _)| *v.id == *job.volume)
+                            .map_or(&root, |(_, dir)| dir);
+                        local::answer(root, payload)
+                    }
+                };
+                let _ = job.reply.send(Ok(reply));
             }
         });
         PhoneClient {
@@ -748,6 +798,7 @@ impl PhoneClient {
             reply_timeout: REPLY_TIMEOUT,
             alive: Arc::new(AtomicBool::new(true)),
             closed_by_phone: Arc::new(AtomicBool::new(false)),
+            volume: Arc::from(""),
         }
     }
 }
@@ -1007,5 +1058,48 @@ mod local {
             eof: offset + got as i64 >= len,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::PhoneClient;
+    use crate::windroid::StorageVolume;
+    use std::fs;
+
+    #[test]
+    fn addresses_each_volume_by_its_id() {
+        let base = std::env::temp_dir().join(format!("windroidfs-volumes-{}", std::process::id()));
+        let (internal, card) = (base.join("internal"), base.join("card"));
+        fs::create_dir_all(&internal).unwrap();
+        fs::create_dir_all(&card).unwrap();
+        fs::write(internal.join("phone.txt"), b"phone").unwrap();
+        fs::write(card.join("card.txt"), b"card").unwrap();
+        let volume = StorageVolume {
+            id: "1234-ABCD".into(),
+            label: "SD card".into(),
+            removable: true,
+            ..Default::default()
+        };
+        let phone = PhoneClient::local_with_volumes(internal, vec![(volume, card)]);
+
+        let volumes = phone.storage_volumes().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].label, "SD card");
+
+        let names = |client: &PhoneClient| -> Vec<String> {
+            client
+                .list_dir("/")
+                .unwrap()
+                .into_iter()
+                .map(|f| f.name)
+                .collect()
+        };
+        assert_eq!(names(&phone), ["phone.txt"]);
+        let sd = phone.on_volume("1234-ABCD");
+        assert_eq!(sd.volume_id(), "1234-ABCD");
+        assert_eq!(names(&sd), ["card.txt"]);
+        assert_eq!(phone.volume_id(), "");
+        let _ = fs::remove_dir_all(&base);
     }
 }
