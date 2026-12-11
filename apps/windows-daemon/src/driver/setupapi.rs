@@ -156,6 +156,28 @@ impl DevInfoSet {
         (ok != 0).then(|| from_wide(&buf))
     }
 
+    pub fn compatible_ids(&self, node: &DeviceNode) -> Vec<String> {
+        let mut buf = [0u16; 2048];
+        let ok = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                self.0,
+                &node.data,
+                SPDRP_COMPATIBLEIDS,
+                null_mut(),
+                buf.as_mut_ptr() as *mut u8,
+                size_of_val(&buf) as u32,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        buf.split(|&c| c == 0)
+            .take_while(|part| !part.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect()
+    }
+
     /// The driver-store INF the device is currently installed with, e.g. `oem10.inf`.
     pub fn current_inf(&self, node: &DeviceNode) -> Option<String> {
         let mut buf = [0u16; 260];
@@ -550,6 +572,23 @@ pub fn presence(instance_id: &str) -> Presence {
     } else {
         Presence::Disconnected
     }
+}
+
+pub fn problem_code(instance_id: &str) -> Option<u32> {
+    let id = to_wide(instance_id);
+    let mut devinst = 0u32;
+    if unsafe { CM_Locate_DevNodeW(&mut devinst, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) }
+        != CR_SUCCESS
+    {
+        return None;
+    }
+    let (mut status, mut problem) = (0u32, 0u32);
+    (unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0) } == CR_SUCCESS)
+        .then_some(if status & DN_HAS_PROBLEM != 0 {
+            problem
+        } else {
+            0
+        })
 }
 
 pub fn uninstall_driver_package(inf_name: &str) -> Result<(), DriverError> {

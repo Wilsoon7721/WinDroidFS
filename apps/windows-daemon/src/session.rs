@@ -10,7 +10,10 @@ use rusb::{
     Context, Device, DeviceHandle, Direction, Recipient, RequestType, TransferType, UsbContext,
 };
 
-use crate::android::{aoa_identities, is_aoa_identity, is_normal_android_identity};
+use crate::android::{
+    ADB_INTERFACE, InterfaceClass, PHONE_MAKER_VIDS, Recognised, aoa_identities,
+    describe_interfaces, is_aoa_identity, may_be_phone, recognise,
+};
 use crate::driver;
 use crate::global_drive;
 use crate::ipc::transport::send;
@@ -268,12 +271,69 @@ fn usb_phones() -> Vec<(u16, u16)> {
         .filter_map(|device| {
             let desc = device.device_descriptor().ok()?;
             let (vid, pid) = (desc.vendor_id(), desc.product_id());
-            (is_normal_android_identity(vid, pid) || is_aoa_identity(vid, pid))
+            (is_aoa_identity(vid, pid) || recognise_device(&device, vid, pid).is_some())
                 .then_some((vid, pid))
         })
         .collect();
     phones.sort_unstable();
     phones
+}
+
+fn usb_debugging_on() -> bool {
+    let Ok(context) = Context::new() else {
+        return false;
+    };
+    let Ok(devices) = context.devices() else {
+        return false;
+    };
+    devices.iter().any(|device| {
+        device.device_descriptor().is_ok_and(|desc| {
+            let (vid, pid) = (desc.vendor_id(), desc.product_id());
+            let interfaces = usb_interfaces(&device);
+            interfaces.contains(&ADB_INTERFACE)
+                && (is_aoa_identity(vid, pid) || recognise(vid, pid, &interfaces).is_some())
+        })
+    })
+}
+
+pub fn usb_interfaces(device: &Device<Context>) -> Vec<InterfaceClass> {
+    let config = device
+        .active_config_descriptor()
+        .or_else(|_| device.config_descriptor(0));
+    let Ok(config) = config else {
+        return Vec::new();
+    };
+    let mut classes = Vec::new();
+    for interface in config.interfaces() {
+        for d in interface.descriptors() {
+            let class = (d.class_code(), d.sub_class_code(), d.protocol_code());
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
+        }
+    }
+    classes
+}
+
+static SKIPPED: std::sync::Mutex<Vec<(u16, u16)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn recognise_device(device: &Device<Context>, vid: u16, pid: u16) -> Option<Recognised> {
+    if is_aoa_identity(vid, pid) {
+        return None;
+    }
+    let interfaces = usb_interfaces(device);
+    let recognised = recognise(vid, pid, &interfaces);
+    if recognised.is_none() && may_be_phone(&interfaces) {
+        let mut skipped = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+        if !skipped.contains(&(vid, pid)) {
+            skipped.push((vid, pid));
+            log::info!(
+                "Not treating {vid:04X}:{pid:04X} as a phone: unknown vendor ({}). Turn on USB debugging on the phone if it is one.",
+                describe_interfaces(&interfaces)
+            );
+        }
+    }
+    recognised
 }
 
 /// Connect to the phone, mount it, and stay mounted until `stop` is requested or the phone goes away.
@@ -668,16 +728,18 @@ fn phone_is_tethering() -> bool {
         return false;
     };
     devices.iter().any(|device| {
-        device
-            .device_descriptor()
-            .is_ok_and(|desc| is_normal_android_identity(desc.vendor_id(), desc.product_id()))
-            && device.active_config_descriptor().is_ok_and(|config| {
-                config.interfaces().any(|interface| {
-                    interface.descriptors().any(|d| {
-                        is_network_interface(d.class_code(), d.sub_class_code(), d.protocol_code())
-                    })
+        device.device_descriptor().is_ok_and(|desc| {
+            let (vid, pid) = (desc.vendor_id(), desc.product_id());
+            !is_aoa_identity(vid, pid)
+                && (PHONE_MAKER_VIDS.contains(&vid)
+                    || recognise(vid, pid, &usb_interfaces(&device)).is_some())
+        }) && device.active_config_descriptor().is_ok_and(|config| {
+            config.interfaces().any(|interface| {
+                interface.descriptors().any(|d| {
+                    is_network_interface(d.class_code(), d.sub_class_code(), d.protocol_code())
                 })
             })
+        })
     })
 }
 
@@ -1079,7 +1141,14 @@ fn find_phone(stop: &Stop, timeout: Duration) -> rusb::Result<Option<Found>> {
         for device in context.devices()?.iter() {
             let desc = device.device_descriptor()?;
             let (vid, pid) = (desc.vendor_id(), desc.product_id());
-            if is_normal_android_identity(vid, pid) {
+            if let Some(why) = recognise_device(&device, vid, pid) {
+                log::info!(
+                    "Found {vid:04X}:{pid:04X} at bus {} port {} ({}; interfaces {}).",
+                    device.bus_number(),
+                    device.port_number(),
+                    why.reason(),
+                    describe_interfaces(&usb_interfaces(&device))
+                );
                 return Ok(Some(Found::Normal(vid, pid)));
             }
             if is_aoa_identity(vid, pid) {
@@ -1092,13 +1161,16 @@ fn find_phone(stop: &Stop, timeout: Duration) -> rusb::Result<Option<Found>> {
     }
 }
 
+const DEVICE_LIST_WAIT: Duration = Duration::from_secs(10);
+
 /// Swap the phone onto WinUSB, send the AOA handshake, then put its driver back. `Err` says why for the user.
 fn handshake_with_driver_swap(vid: u16, pid: u16) -> rusb::Result<Result<(), String>> {
     let mut attempt = 1;
     let instance_id = loop {
-        let Some(instance_id) = driver::find_connected_device(vid, pid) else {
+        let Some(instance_id) = driver::wait_for_device(&[(vid, pid)], DEVICE_LIST_WAIT) else {
             return Ok(Err(format!(
-                "Found {vid:04X}:{pid:04X} over USB, but not in Windows' device list."
+                "Found {vid:04X}:{pid:04X} over USB, but Windows didn't list it within {} seconds.",
+                DEVICE_LIST_WAIT.as_secs()
             )));
         };
         match send(&Request::BeginSwap {

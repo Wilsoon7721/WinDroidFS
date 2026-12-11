@@ -8,7 +8,7 @@ use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{
     INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
-use windroidfs::android::{ANDROID_VIDS, is_aoa_identity, is_normal_android_identity};
+use windroidfs::android::{is_aoa_identity, recognise, restorable_vids};
 use windroidfs::driver::{self, WinUsbSwap, parse_parent_instance_id};
 use windroidfs::global_drive;
 use windroidfs::ipc::transport::{Connection, accept_one};
@@ -135,7 +135,7 @@ impl ServiceState {
             }
 
             Request::RestoreAll => {
-                match driver::restore_android_drivers(ANDROID_VIDS, is_aoa_identity) {
+                match driver::restore_android_drivers(&restorable_vids(), is_aoa_identity) {
                     Ok(list) if list.is_empty() => Response::Ok {
                         detail: "nothing to restore".into(),
                     },
@@ -262,7 +262,7 @@ fn require_identity(instance_id: &str, expected: Identity) -> Result<(), String>
         return Err(format!("{instance_id} is not a recognizable USB device id"));
     };
     let allowed = match expected {
-        Identity::Normal => is_normal_android_identity(vid, pid),
+        Identity::Normal => recognise(vid, pid, &driver::interface_classes(instance_id)).is_some(),
         Identity::Accessory => is_aoa_identity(vid, pid),
     };
     if allowed {
@@ -557,7 +557,7 @@ fn report_restore() -> String {
         return "Skipped driver restore (not elevated).".into();
     }
     let _ = driver::recover_from_journal();
-    match driver::restore_android_drivers(ANDROID_VIDS, is_aoa_identity) {
+    match driver::restore_android_drivers(&restorable_vids(), is_aoa_identity) {
         Ok(list) if list.is_empty() => "No drivers needed restoring.".into(),
         Ok(list) => format!("Restored {} device(s).", list.len()),
         Err(e) => format!("Driver restore failed: {e}"),

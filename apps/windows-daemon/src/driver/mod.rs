@@ -652,6 +652,41 @@ pub fn ensure_winusb(instance_id: &str) -> Result<bool, DriverError> {
 
 /// The instance ID of the connected device with this VID:PID (the device itself, not one of
 /// its interfaces), e.g. `USB\VID_04E8&PID_6860\R5CY204BABT`.
+pub fn interface_classes(instance_id: &str) -> Vec<crate::android::InterfaceClass> {
+    let mut classes = Vec::new();
+    for id in std::iter::once(instance_id.to_string()).chain(setupapi::children(instance_id)) {
+        let Ok((set, node)) = DevInfoSet::open(&id) else {
+            continue;
+        };
+        for compatible in set.compatible_ids(&node) {
+            if let Some(class) = crate::android::parse_compatible_id(&compatible)
+                && !classes.contains(&class)
+            {
+                classes.push(class);
+            }
+        }
+    }
+    classes
+}
+
+pub fn describe_state(instance_id: &str) -> String {
+    let Ok((set, node)) = DevInfoSet::open(instance_id) else {
+        return format!("{instance_id} is not in Windows' device list");
+    };
+    let service = set.service(&node).unwrap_or_else(|| "no driver".into());
+    let inf = set.current_inf(&node).unwrap_or_else(|| "no INF".into());
+    let problem = match setupapi::problem_code(instance_id) {
+        Some(0) => "working".to_string(),
+        Some(code) => format!("problem code {code}"),
+        None => "not connected".to_string(),
+    };
+    let children = setupapi::children(instance_id);
+    format!(
+        "driver {service} ({inf}), {problem}, {} child devnode(s)",
+        children.len()
+    )
+}
+
 pub fn find_connected_device(vid: u16, pid: u16) -> Option<String> {
     let set = DevInfoSet::all_usb().ok()?;
     set.devices()
