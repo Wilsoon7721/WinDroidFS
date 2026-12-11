@@ -150,3 +150,7 @@ apps/windows-daemon/installer/deps/
 # Signing keys never belong in the repository
 *.jks
 *.keystore
+
+# Release builds from build-release.bat
+/WinDroidFS-*.exe
+/WinDroidFS-*.apk
