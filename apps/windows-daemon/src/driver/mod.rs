@@ -1,3 +1,4 @@
+#[allow(clippy::manual_c_str_literals, clippy::collapsible_if)]
 mod package;
 mod setupapi;
 

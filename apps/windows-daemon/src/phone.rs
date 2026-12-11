@@ -275,8 +275,6 @@ impl PhoneClient {
         })
     }
 
-    /// Writes
-
     /// Send a write-type request and unwrap its `OperationResponse`
     fn operation(&self, payload: Payload) -> Result<OperationResponse, PhoneError> {
         let Payload::OpResponse(resp) = self.call(payload)? else {
