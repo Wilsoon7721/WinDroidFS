@@ -47,6 +47,8 @@ const LISTING_TTL: Duration = Duration::from_secs(3);
 /// How long Windows itself may cache file metadata before asking again (in milliseconds).
 const KERNEL_INFO_TIMEOUT_MS: u32 = 1000;
 
+const DISPATCHER_THREADS: u32 = 4;
+
 /// Cluster size reported to Windows. Only affects "size on disk" in file properties.
 const ALLOCATION_UNIT: u64 = 4096;
 
@@ -375,7 +377,7 @@ pub fn mount(phone: PhoneClient, options: &MountOptions) -> Result<Mount, MountE
     .ok_or_else(|| MountError::Failed("every drive letter is in use".into()))?;
     host.mount(format!("{drive}:"))
         .map_err(|e| failed(&format!("couldn't mount {drive}:"), &e))?;
-    host.start()
+    host.start_with_threads(DISPATCHER_THREADS)
         .map_err(|e| failed("couldn't start the filesystem", &e))?;
 
     Ok(Mount {
