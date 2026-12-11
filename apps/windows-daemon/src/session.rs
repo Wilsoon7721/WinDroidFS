@@ -134,6 +134,10 @@ pub enum Event {
     StorageUnmounted {
         drive: char,
     },
+    StorageUnreadable {
+        device_name: String,
+        name: String,
+    },
 }
 
 /// How a connection ended. Always unmounted by then.
@@ -955,6 +959,7 @@ struct ExtraStorage<'a> {
     options: &'a Options,
     drives: Vec<ExtraDrive>,
     failed: Vec<String>,
+    warned: Vec<String>,
     supported: bool,
     next_check: Instant,
 }
@@ -967,6 +972,7 @@ impl<'a> ExtraStorage<'a> {
             options,
             drives: Vec::new(),
             failed: Vec::new(),
+            warned: Vec::new(),
             supported: true,
             next_check: Instant::now(),
         }
@@ -1003,6 +1009,27 @@ impl<'a> ExtraStorage<'a> {
             unmount_extra(drive, on_event);
         }
         self.failed.retain(|id| volumes.iter().any(|v| v.id == *id));
+        self.warned
+            .retain(|id| volumes.iter().any(|v| v.id == *id && v.unreadable));
+
+        let (unreadable, volumes): (Vec<_>, Vec<_>) =
+            volumes.into_iter().partition(|v| v.unreadable);
+        for volume in unreadable {
+            if self.warned.contains(&volume.id) {
+                continue;
+            }
+            let name = if volume.label.trim().is_empty() {
+                "storage".to_string()
+            } else {
+                volume.label.clone()
+            };
+            log::warn!("⚠️  The phone found {name} but Android can't read it, so it isn't shown.");
+            on_event(Event::StorageUnreadable {
+                device_name: self.device_name.to_string(),
+                name,
+            });
+            self.warned.push(volume.id);
+        }
 
         for volume in volumes {
             let known =
@@ -1454,6 +1481,35 @@ fn find_aoa_endpoints(device: &Device<Context>) -> rusb::Result<Option<(u8, u8, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warns_once_about_storage_android_cant_read() {
+        let root =
+            std::env::temp_dir().join(format!("windroidfs-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let volume = crate::windroid::StorageVolume {
+            id: "unreadable-0".into(),
+            label: "USB storage 1".into(),
+            removable: true,
+            unreadable: true,
+            ..Default::default()
+        };
+        let phone = PhoneClient::local_with_volumes(root.clone(), vec![(volume, root.clone())]);
+        let options = Options::default();
+        let events = std::cell::RefCell::new(Vec::new());
+        let on_event = |event: Event| events.borrow_mut().push(event);
+        let mut storage = ExtraStorage::new(&phone, "Pixel", &options);
+        storage.sync(&on_event);
+        storage.sync(&on_event);
+        let events = events.into_inner();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            Event::StorageUnreadable { device_name, name } if device_name == "Pixel" && name == "USB storage 1"
+        ));
+        assert!(storage.drives.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn seen(link: LinkChoice, usb: bool, tether: bool) -> Presence {
         Presence {

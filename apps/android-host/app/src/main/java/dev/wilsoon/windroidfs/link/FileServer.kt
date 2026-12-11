@@ -29,7 +29,7 @@ import java.io.RandomAccessFile
 /** Progress of the file being written. [bytesTotal] is its current size, which Explorer sets up front. */
 data class WriteProgress(val fileName: String, val bytesDone: Long, val bytesTotal: Long)
 
-data class StorageRoot(val id: String, val label: String, val removable: Boolean, val dir: File)
+data class StorageRoot(val id: String, val label: String, val removable: Boolean, val dir: File?)
 
 /**
  * Answers the PC's file requests against shared storage. Every path is checked to stay inside
@@ -125,22 +125,25 @@ class FileServer(
             volumes = extraVolumes()
             volumes.find { it.id == volumeId }
         }
-        return known?.let { runCatching { it.dir.canonicalPath }.getOrNull() }
+        val dir = known?.dir ?: return null
+        return runCatching { dir.canonicalPath }.getOrNull()
     }
 
     private fun storageVolumes(): StorageVolumesResponse {
         volumes = extraVolumes()
         val reply = StorageVolumesResponse.newBuilder()
         for (volume in volumes) {
-            val stats = runCatching { StatFs(volume.dir.path) }.getOrNull() ?: continue
-            reply.addVolumes(
-                StorageVolume.newBuilder()
-                    .setId(volume.id)
-                    .setLabel(volume.label)
-                    .setRemovable(volume.removable)
-                    .setTotalBytes(stats.totalBytes)
-                    .setFreeBytes(stats.availableBytes),
-            )
+            val entry = StorageVolume.newBuilder()
+                .setId(volume.id)
+                .setLabel(volume.label)
+                .setRemovable(volume.removable)
+            val dir = volume.dir
+            if (dir == null) {
+                reply.addVolumes(entry.setUnreadable(true))
+                continue
+            }
+            val stats = runCatching { StatFs(dir.path) }.getOrNull() ?: continue
+            reply.addVolumes(entry.setTotalBytes(stats.totalBytes).setFreeBytes(stats.availableBytes))
         }
         return reply.build()
     }

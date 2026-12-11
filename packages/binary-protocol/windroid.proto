@@ -66,6 +66,7 @@ message StorageVolume {
   bool removable = 3;
   int64 total_bytes = 4;
   int64 free_bytes = 5;
+  bool unreadable = 6;
 }
 
 message UpdateNotice {

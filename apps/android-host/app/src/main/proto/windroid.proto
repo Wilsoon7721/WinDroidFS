@@ -66,6 +66,7 @@ message StorageVolume {
   bool removable = 3;
   int64 total_bytes = 4;
   int64 free_bytes = 5;
+  bool unreadable = 6;
 }
 
 // The PC telling the phone its app needs updating. The PC decides, from the app's version code in Pong, and the phone

@@ -420,6 +420,9 @@ fn supervise(shared: &Shared) {
                     update_storage(shared, storage);
                 }
             }
+            Event::StorageUnreadable { device_name, name } => {
+                warn_unreadable_storage(&device_name, &name)
+            }
             Event::StorageUnmounted { drive } => {
                 if let Status::Mounted { mut storage, .. } = shared.status() {
                     storage.retain(|(letter, _)| *letter != drive);
@@ -900,6 +903,27 @@ fn note_phone_outdated(
     let text = format!(
         "Update the WinDroidFS app on {phone}.\n\n{why}\n\nUpdate it where you installed it from: F-Droid, IzzyOnDroid \
          or the GitHub releases page."
+    );
+    std::thread::spawn(move || {
+        message_box(
+            &text,
+            "WinDroidFS",
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    });
+}
+
+fn warn_unreadable_storage(device_name: &str, name: &str) {
+    let phone = if device_name.is_empty() {
+        "Your phone"
+    } else {
+        device_name
+    };
+    let text = format!(
+        "{phone} found {name}, but Android can't read it, so WinDroidFS can't show it.\n\n\
+         Android reads only FAT32 and exFAT storage. Partitions in other formats, such as NTFS, \
+         or damaged ones, stay hidden. Linux partitions (ext4) aren't reported by Android at all.\n\n\
+         To open it, put it in this PC directly instead."
     );
     std::thread::spawn(move || {
         message_box(

@@ -33,7 +33,8 @@ class FileServerVolumesTest {
             internal,
             locked = { locked },
             extraVolumes = {
-                if (mounted) listOf(StorageRoot("1234-ABCD", "SD card", true, card)) else emptyList()
+                val unreadable = StorageRoot("unreadable-0", "USB storage 1", true, null)
+                if (mounted) listOf(StorageRoot("1234-ABCD", "SD card", true, card), unreadable) else listOf(unreadable)
             },
         )
     }
@@ -57,9 +58,18 @@ class FileServerVolumesTest {
     fun listsTheExtraVolumes() {
         val volumes = send("") { setStorageRequest(StorageVolumesRequest.getDefaultInstance()) }
             .storageResponse.volumesList
-        assertEquals(listOf("1234-ABCD"), volumes.map { it.id })
+        assertEquals(listOf("1234-ABCD", "unreadable-0"), volumes.map { it.id })
         assertEquals("SD card", volumes[0].label)
         assertTrue(volumes[0].removable)
+        assertFalse(volumes[0].unreadable)
+        assertEquals("USB storage 1", volumes[1].label)
+        assertTrue(volumes[1].unreadable)
+    }
+
+    @Test
+    fun anUnreadableVolumeServesNothing() {
+        send("") { setStorageRequest(StorageVolumesRequest.getDefaultInstance()) }
+        assertEquals(ErrorCode.NOT_FOUND, list("unreadable-0", "/").errorCode)
     }
 
     @Test
