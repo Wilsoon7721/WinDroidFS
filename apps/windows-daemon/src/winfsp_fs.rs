@@ -38,6 +38,7 @@ use crate::adb::AdbPhone;
 use crate::adb_files::{self, AdbFiles, RESTRICTED_FOLDERS};
 use crate::global_drive;
 use crate::phone::{self, MAX_READ, MAX_WRITE, PhoneClient, PhoneError, ReadChunk};
+use crate::read_cache::{self, ReadCache};
 use crate::windroid::{self as proto, ErrorCode};
 
 /// How long a directory listing is trusted. Short, because the phone's files can change while mounted (a new photo, say): a file created on the phone shows up after at most this long.
@@ -175,6 +176,7 @@ pub struct MountOptions {
 struct Storage {
     phone: PhoneClient,
     adb: Option<AdbFiles>,
+    cache: ReadCache,
 }
 
 impl Storage {
@@ -203,7 +205,21 @@ impl Storage {
         }
     }
 
+    fn read_cached(
+        &self,
+        path: &str,
+        size: u64,
+        stamp: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, PhoneError> {
+        self.cache.read(path, size, stamp, offset, buf, |at, len| {
+            self.read(path, at, len).map(|chunk| chunk.data)
+        })
+    }
+
     fn create(&self, path: &str, is_directory: bool) -> Result<proto::FileInfo, PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.create(path, is_directory),
             None => self.phone.create(path, is_directory),
@@ -216,6 +232,7 @@ impl Storage {
         offset: u64,
         data: &[u8],
     ) -> Result<(u64, proto::FileInfo), PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.write(path, offset, data),
             None => self.phone.write(path, offset, data),
@@ -223,6 +240,7 @@ impl Storage {
     }
 
     fn truncate(&self, path: &str, size: u64) -> Result<proto::FileInfo, PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.truncate(path, size),
             None => self.phone.truncate(path, size),
@@ -230,6 +248,7 @@ impl Storage {
     }
 
     fn delete(&self, path: &str) -> Result<(), PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.delete(path),
             None => self.phone.delete(path),
@@ -238,6 +257,7 @@ impl Storage {
 
     /// Through adb when either end is restricted: the phone app can't reach that end.
     fn rename(&self, from: &str, to: &str, replace_existing: bool) -> Result<(), PhoneError> {
+        self.cache.clear();
         match self.adb(from).or(self.adb(to)) {
             Some(adb) => adb.rename(from, to, replace_existing),
             None => self.phone.rename(from, to, replace_existing),
@@ -245,6 +265,7 @@ impl Storage {
     }
 
     fn set_modified(&self, path: &str, modified_ms: i64) -> Result<(), PhoneError> {
+        self.cache.forget(path);
         match self.adb(path) {
             Some(adb) => adb.set_modified(path, modified_ms),
             None => self.phone.set_modified(path, modified_ms),
@@ -312,6 +333,7 @@ pub fn mount(phone: PhoneClient, options: &MountOptions) -> Result<Mount, MountE
         files: Storage {
             phone,
             adb: options.adb.clone().map(AdbFiles::new),
+            cache: ReadCache::new(),
         },
         restricted: restricted.clone(),
         mounted_ms: SystemTime::now()
@@ -751,7 +773,8 @@ impl FileSystemContext for PhoneFs {
     }
 
     fn read(&self, context: &PhoneFile, buffer: &mut [u8], offset: u64) -> winfsp::Result<u32> {
-        let size = context.info().file_size;
+        let info = context.info();
+        let size = info.file_size;
         if offset >= size {
             return Err(FspError::NTSTATUS(STATUS_END_OF_FILE));
         }
@@ -766,6 +789,19 @@ impl FileSystemContext for PhoneFs {
 
         // One phone request carries at most MAX_READ, so fill bigger reads in pieces.
         let want = buffer.len().min((size - offset) as usize);
+        if (want as u64) < read_cache::BLOCK {
+            let n = self
+                .files
+                .read_cached(
+                    &path,
+                    size,
+                    info.last_write_time,
+                    offset,
+                    &mut buffer[..want],
+                )
+                .map_err(nt_error)?;
+            return Ok(n as u32);
+        }
         let mut filled = 0;
         while filled < want {
             let len = (want - filled).min(MAX_READ as usize) as u32;
