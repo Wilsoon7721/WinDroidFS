@@ -24,9 +24,7 @@ fn find_adb() -> Option<PathBuf> {
         .iter()
         .filter_map(std::env::var_os)
         .map(PathBuf::from)
-        .chain(
-            std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Android").join("Sdk")),
-        )
+        .chain(crate::folders::local_app_data().map(|l| l.join("Android").join("Sdk")))
         .map(|sdk| sdk.join("platform-tools"));
     on_path
         .into_iter()

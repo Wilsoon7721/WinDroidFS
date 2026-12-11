@@ -102,8 +102,7 @@ pub fn start_service_log() {
 
 /// The folder the log file is in - used for "Open log folder"
 pub fn log_dir() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local).join("WinDroidFS"))
+    Some(crate::folders::local_app_data()?.join("WinDroidFS"))
 }
 
 /// Open the log for appending - first moving it aside if it's already full

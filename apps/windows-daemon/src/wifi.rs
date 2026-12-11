@@ -42,7 +42,7 @@ pub struct PairedPhone {
 }
 
 fn dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("WinDroidFS"))
+    Some(crate::folders::roaming_app_data()?.join("WinDroidFS"))
 }
 
 /// The identity, made and saved the first time it's needed.
