@@ -412,7 +412,24 @@ fn drive_letter_free(letter: char) -> bool {
         return false;
     }
     let used = unsafe { GetLogicalDrives() };
-    used & (1 << (letter as u8 - b'A')) == 0
+    used & (1 << (letter as u8 - b'A')) == 0 && !remembered_network_drive(letter)
+}
+
+fn remembered_network_drive(letter: char) -> bool {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW,
+    };
+    let path: Vec<u16> = format!("Network\\{letter}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    let opened =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) } == 0;
+    if opened {
+        unsafe { RegCloseKey(key) };
+    }
+    opened
 }
 
 /// Make a phone's name usable as a volume label.
