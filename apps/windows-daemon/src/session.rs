@@ -73,7 +73,10 @@ pub enum LinkChoice {
 /// Whether connecting may need the driver service. Only Direct USB swaps drivers.
 pub fn needs_service(link: LinkChoice) -> bool {
     match link {
-        LinkChoice::Auto => tether::phone_address().is_none() && adb::phone().is_none(),
+        LinkChoice::Auto => {
+            tether::phone_address().is_none()
+                && !(usb_debugging_on() && adb::phone_without_holding_it().is_some())
+        }
         LinkChoice::DirectUsb => true,
         LinkChoice::Tethering | LinkChoice::Adb | LinkChoice::Wifi => false,
     }
@@ -207,6 +210,7 @@ pub struct Presence {
     link: LinkChoice,
     /// Whether an Android phone is on USB at ALL (ignores accessory vs regular USB)
     usb: bool,
+    debugging: bool,
     tether: Option<SocketAddr>,
     adb: bool,
     wifi: bool,
@@ -238,6 +242,7 @@ impl Presence {
 pub fn presence(link: LinkChoice) -> Presence {
     let tether = tether::phone_address();
     let usb = !usb_phones().is_empty();
+    let debugging = link == LinkChoice::Auto && usb && usb_debugging_on();
     let adb = link == LinkChoice::Adb && adb::phone().is_some();
     let wifi = match link {
         LinkChoice::Wifi => wifi::reachable(),
@@ -247,6 +252,7 @@ pub fn presence(link: LinkChoice) -> Presence {
     Presence {
         link,
         usb,
+        debugging,
         tether,
         adb,
         wifi,
@@ -480,8 +486,14 @@ fn connect_phone(
     }
 
     // Also before Direct USB, which needs the adb server to let go of the phone
-    if matches!(link, LinkChoice::Auto | LinkChoice::Adb) {
-        match adb::phone() {
+    let ask_adb = link == LinkChoice::Adb || (link == LinkChoice::Auto && usb_debugging_on());
+    if ask_adb {
+        let found = if link == LinkChoice::Adb {
+            adb::phone()
+        } else {
+            adb::phone_without_holding_it()
+        };
+        match found {
             Some(phone) => {
                 log::info!("Found {} through adb.", phone.serial);
                 return Ok(connect_adb(&phone, stop, on_event));
@@ -491,7 +503,13 @@ fn connect_phone(
                     "adb doesn't see the phone. Turn on USB debugging, allow this PC on the phone, and install Android's platform-tools.",
                 )));
             }
-            None => {}
+            None => {
+                if adb::server_running() {
+                    log::warn!(
+                        "⚠️  adb is running but doesn't list the phone as ready, and may hold it. Allow this PC on the phone, or close what's using adb (Android Studio, `adb kill-server`), if Direct USB stalls."
+                    );
+                }
+            }
         }
     }
 
@@ -1444,6 +1462,17 @@ mod tests {
             tether: tether.then(|| "192.168.42.129:9999".parse().unwrap()),
             ..Presence::default()
         }
+    }
+
+    #[test]
+    fn turning_on_usb_debugging_counts_as_a_change() {
+        let held = seen(LinkChoice::Auto, true, false);
+        let mut now = held.clone();
+        now.debugging = true;
+        assert_ne!(held, now);
+        let mut settled = held.clone();
+        settled.adopt_usb(&now);
+        assert_ne!(settled, now);
     }
 
     #[test]
