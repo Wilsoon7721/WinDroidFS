@@ -26,7 +26,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 use windroidfs::ipc::transport;
-use windroidfs::session::{self, DriveChoice, Ended, Event, LinkChoice, Options, Stop, UsbSpeed};
+use windroidfs::session::{
+    self, DriveChoice, Ended, Event, LinkChoice, Options, Route, Stop, UsbSpeed,
+};
 use windroidfs::usb_watch::UsbWatch;
 use windroidfs::{instance, logging, pairing, wifi};
 
@@ -88,6 +90,7 @@ enum Status {
         device_name: String,
         webdav: bool,
         usb_speed: UsbSpeed,
+        route: Route,
     },
     /// The last connection ended or failed; waiting for the phone to be unplugged before trying again (see `supervise`).
     Ended(String),
@@ -109,6 +112,7 @@ impl Status {
                 device_name,
                 webdav,
                 usb_speed,
+                route,
             } => {
                 let name = if device_name.is_empty() {
                     "Phone"
@@ -116,10 +120,11 @@ impl Status {
                     device_name.as_str()
                 };
                 let via = if *webdav { ", WebDAV" } else { "" };
-                format!(
-                    "{name} is mounted at {drive}: ({}{via})",
-                    session::speed_name(*usb_speed)
-                )
+                let link = match route {
+                    Route::DirectUsb => session::speed_name(*usb_speed),
+                    other => other.name(),
+                };
+                format!("{name} is mounted at {drive}: ({link}{via})")
             }
             Status::Ended(why) => why.clone(),
         }
@@ -391,12 +396,14 @@ fn supervise(shared: &Shared) {
                 device_name,
                 webdav,
                 usb_speed,
+                route,
             } => {
                 shared.set_status(Status::Mounted {
                     drive,
                     device_name,
                     webdav,
                     usb_speed,
+                    route,
                 });
                 warn_if_slow(shared, usb_speed);
                 if open_when_mounted {

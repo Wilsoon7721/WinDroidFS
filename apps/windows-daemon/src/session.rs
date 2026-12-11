@@ -118,6 +118,7 @@ pub enum Event {
         webdav: bool,
         /// How fast the USB link is - see [`speed_advice`].
         usb_speed: UsbSpeed,
+        route: Route,
     },
 }
 
@@ -336,6 +337,7 @@ fn connect_and_serve(
             device_name,
             forward,
             limited_folders,
+            route,
             ..
         }) => {
             // adb's Android/data access goes around the phone app, so not when the phone limits what's shared
@@ -343,7 +345,7 @@ fn connect_and_serve(
                 .as_ref()
                 .filter(|_| !limited_folders)
                 .map(|f| f.phone().clone());
-            let ended = serve(phone, &device_name, adb, options, stop, on_event);
+            let ended = serve(phone, &device_name, route, adb, options, stop, on_event);
             drop(forward);
             ended
         }
@@ -787,6 +789,7 @@ fn unpublish_drive(drive: char) {
 fn serve(
     phone: PhoneClient,
     device_name: &str,
+    route: Route,
     adb: Option<adb::AdbPhone>,
     options: &Options,
     stop: &Stop,
@@ -819,6 +822,7 @@ fn serve(
                     device_name: device_name.to_string(),
                     webdav: false,
                     usb_speed: phone.usb_speed(),
+                    route,
                 });
                 let ended = wait_while_mounted(&phone, stop, || {
                     if mount.take_restricted_hit() {
@@ -844,7 +848,7 @@ fn serve(
             }
         }
     }
-    mount_webdav(phone, device_name, options.drive, stop, on_event)
+    mount_webdav(phone, device_name, route, options.drive, stop, on_event)
 }
 
 /// If this side ended the connection, tell the phone, so its app shows it as ended at once.
@@ -874,6 +878,7 @@ fn wait_while_mounted(phone: &PhoneClient, stop: &Stop, tick: impl Fn()) -> Ende
 fn mount_webdav(
     phone: PhoneClient,
     device_name: &str,
+    route: Route,
     drive: DriveChoice,
     stop: &Stop,
     on_event: &dyn Fn(Event),
@@ -916,6 +921,7 @@ fn mount_webdav(
         device_name: device_name.to_string(),
         webdav: true,
         usb_speed: phone.usb_speed(),
+        route,
     });
 
     let ended = wait_while_mounted(&phone, stop, || {});
