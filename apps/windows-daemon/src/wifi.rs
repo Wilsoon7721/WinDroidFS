@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -160,6 +160,10 @@ pub struct Advert {
 
 /// Phones advertising `service` (mDNS / DNS-SD), listened for for `wait`.
 pub fn browse(service: &str, wait: Duration) -> Vec<Advert> {
+    browse_until(service, wait, |_| false)
+}
+
+fn browse_until(service: &str, wait: Duration, enough: impl Fn(&Advert) -> bool) -> Vec<Advert> {
     let Ok(mdns) = mdns_sd::ServiceDaemon::new() else {
         return Vec::new();
     };
@@ -174,39 +178,135 @@ pub fn browse(service: &str, wait: Duration) -> Vec<Advert> {
             break;
         };
         if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
-            let id = info
-                .get_property_val_str("id")
-                .unwrap_or_default()
-                .to_string();
-            let name = info
-                .get_property_val_str("name")
-                .unwrap_or("Phone")
-                .to_string();
-            let addresses = info
-                .get_addresses_v4()
-                .into_iter()
-                .map(|ip| SocketAddr::from((ip, info.get_port())))
-                .collect();
-            found.retain(|f| f.id != id);
-            found.push(Advert {
-                id,
-                name,
-                addresses,
-            });
+            let advert = advert(&info);
+            let done = enough(&advert);
+            found.retain(|f| f.id != advert.id);
+            found.push(advert);
+            if done {
+                break;
+            }
         }
     }
     let _ = mdns.shutdown();
     found
 }
 
+fn advert(info: &mdns_sd::ResolvedService) -> Advert {
+    Advert {
+        id: info
+            .get_property_val_str("id")
+            .unwrap_or_default()
+            .to_string(),
+        name: info
+            .get_property_val_str("name")
+            .unwrap_or("Phone")
+            .to_string(),
+        addresses: info
+            .get_addresses_v4()
+            .into_iter()
+            .map(|ip| SocketAddr::from((ip, info.get_port())))
+            .collect(),
+    }
+}
+
+/// Call `found` whenever a paired phone starts advertising, until `stop` returns true. Runs on its own thread.
+pub fn watch(found: impl Fn() + Send + 'static, stop: impl Fn() -> bool + Send + 'static) {
+    let spawned = std::thread::Builder::new()
+        .name("wifi-watch".into())
+        .spawn(move || {
+            let Ok(mdns) = mdns_sd::ServiceDaemon::new() else {
+                return;
+            };
+            let Ok(events) = mdns.browse(PHONE_SERVICE) else {
+                let _ = mdns.shutdown();
+                return;
+            };
+            while !stop() {
+                match events.recv_timeout(Duration::from_secs(1)) {
+                    Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) => {
+                        let id = advert(&info).id;
+                        if paired_phones()
+                            .iter()
+                            .any(|p| fingerprint(&p.certificate) == id)
+                        {
+                            found();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(mdns_sd::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = mdns.shutdown();
+        });
+    if let Err(e) = spawned {
+        log::warn!("⚠️  Can't watch for phones on Wi-Fi ({e}); checking periodically instead.");
+    }
+}
+
+static LAST_FOUND: Mutex<Option<(SocketAddr, Instant)>> = Mutex::new(None);
+const LAST_FOUND_FOR: Duration = Duration::from_secs(15);
+
+fn remember(addr: SocketAddr) {
+    *LAST_FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some((addr, Instant::now()));
+}
+
+fn recently_found() -> Option<SocketAddr> {
+    LAST_FOUND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|(_, at)| at.elapsed() < LAST_FOUND_FOR)
+        .map(|(addr, _)| addr)
+}
+
+/// Every address any paired phone may be at: where they're advertising now first, then where they were last seen.
+fn candidates(phones: &[PairedPhone]) -> Vec<SocketAddr> {
+    let ids: Vec<String> = phones.iter().map(|p| fingerprint(&p.certificate)).collect();
+    let seen = browse_until(PHONE_SERVICE, BROWSE_WAIT, |a| ids.contains(&a.id));
+    let mut all: Vec<SocketAddr> = Vec::new();
+    for phone in phones {
+        for addr in addresses(phone, &seen) {
+            if !all.contains(&addr) {
+                all.push(addr);
+            }
+        }
+    }
+    all.sort_by_key(|addr| !seen.iter().any(|a| a.addresses.contains(addr)));
+    all
+}
+
+/// Connect to every address at once. Sockets arrive in the order they answer; the channel ends once every attempt has.
+fn knock_all(addrs: Vec<SocketAddr>) -> mpsc::Receiver<(SocketAddr, TcpStream)> {
+    let (tx, rx) = mpsc::channel();
+    for addr in addrs {
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("wifi-knock".into())
+            .spawn(
+                move || match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                    Ok(sock) => {
+                        let _ = tx.send((addr, sock));
+                    }
+                    Err(e) => log::debug!("Wi-Fi: nothing at {addr}: {e}"),
+                },
+            );
+    }
+    rx
+}
+
 /// Whether some paired phone is listening on Wi-Fi right now. Only knocks: no TLS.
 pub fn reachable() -> bool {
-    let seen = browse(PHONE_SERVICE, BROWSE_WAIT);
-    paired_phones().iter().any(|phone| {
-        addresses(phone, &seen)
-            .iter()
-            .any(|a| TcpStream::connect_timeout(a, CONNECT_TIMEOUT).is_ok())
-    })
+    let phones = paired_phones();
+    if phones.is_empty() {
+        return false;
+    }
+    match knock_all(candidates(&phones)).recv() {
+        Ok((addr, _)) => {
+            remember(addr);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Where to try `phone`: where it's advertising now, then where it was last seen.
@@ -232,26 +332,49 @@ fn addresses(phone: &PairedPhone, seen: &[Advert]) -> Vec<SocketAddr> {
 
 /// The first paired phone that answers over Wi-Fi, with the TLS handshake done: each side proved it holds the paired key.
 pub fn connect(identity: &Identity) -> Option<(PairedPhone, SocketAddr, TlsStream)> {
-    let seen = browse(PHONE_SERVICE, BROWSE_WAIT);
-    for mut phone in paired_phones() {
-        for addr in addresses(&phone, &seen) {
-            match connect_to(identity, Some(&phone.certificate), addr) {
-                Ok(stream) => {
-                    // Found somewhere new (or on a new port): remember it for next time.
-                    let ip = addr.ip().to_string();
-                    if phone.addresses.first() != Some(&ip) || phone.port != addr.port() {
-                        phone.addresses.retain(|a| *a != ip);
-                        phone.addresses.insert(0, ip);
-                        phone.port = addr.port();
-                        let _ = save_paired(phone.clone());
-                    }
-                    return Some((phone, addr, stream));
-                }
-                Err(e) => log::debug!("Wi-Fi: {} at {addr}: {e}", phone.name),
-            }
-        }
+    let phones = paired_phones();
+    if phones.is_empty() {
+        return None;
     }
-    None
+    let certificates: Vec<Vec<u8>> = phones.iter().map(|p| p.certificate.clone()).collect();
+    let attempt = |addr: SocketAddr, sock: TcpStream| match handshake(
+        identity,
+        Some(certificates.clone()),
+        sock,
+    ) {
+        Ok(stream) => Some((addr, stream)),
+        Err(e) => {
+            log::debug!("Wi-Fi: no paired phone at {addr}: {e}");
+            None
+        }
+    };
+
+    let recent = recently_found()
+        .and_then(|addr| {
+            Some((
+                addr,
+                TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).ok()?,
+            ))
+        })
+        .and_then(|(addr, sock)| attempt(addr, sock));
+    let (addr, stream) = match recent {
+        Some(found) => found,
+        None => knock_all(candidates(&phones))
+            .into_iter()
+            .find_map(|(addr, sock)| attempt(addr, sock))?,
+    };
+
+    let presented = stream.conn.peer_certificates()?.first()?.as_ref().to_vec();
+    let mut phone = phones.into_iter().find(|p| p.certificate == presented)?;
+    remember(addr);
+    let ip = addr.ip().to_string();
+    if phone.addresses.first() != Some(&ip) || phone.port != addr.port() {
+        phone.addresses.retain(|a| *a != ip);
+        phone.addresses.insert(0, ip);
+        phone.port = addr.port();
+        let _ = save_paired(phone.clone());
+    }
+    Some((phone, addr, stream))
 }
 
 /// TLS 1.3 to `addr`, showing this PC's certificate. `pinned`: the only certificate the phone may show; any, while pairing by code.
@@ -260,13 +383,22 @@ pub(crate) fn connect_to(
     pinned: Option<&[u8]>,
     addr: SocketAddr,
 ) -> io::Result<TlsStream> {
+    let sock = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    handshake(identity, pinned.map(|c| vec![c.to_vec()]), sock)
+}
+
+fn handshake(
+    identity: &Identity,
+    accepted: Option<Vec<Vec<u8>>>,
+    mut sock: TcpStream,
+) -> io::Result<TlsStream> {
     let provider = Arc::new(ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Pinned {
-            certificate: pinned.map(<[u8]>::to_vec),
+            certificates: accepted,
             provider,
         }))
         .with_client_auth_cert(
@@ -277,7 +409,6 @@ pub(crate) fn connect_to(
     // The pinned certificate is the check, so the name only fills in SNI.
     let name = ServerName::try_from("windroidfs.phone").map_err(io::Error::other)?;
     let mut conn = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
-    let mut sock = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     sock.set_read_timeout(Some(Duration::from_secs(10)))?;
     sock.set_nodelay(true)?;
     while conn.is_handshaking() {
@@ -290,7 +421,7 @@ pub(crate) fn connect_to(
 /// `None` only while pairing by code, where comparing the code is the check.
 #[derive(Debug)]
 struct Pinned {
-    certificate: Option<Vec<u8>>,
+    certificates: Option<Vec<Vec<u8>>>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -304,9 +435,9 @@ impl ServerCertVerifier for Pinned {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         if self
-            .certificate
+            .certificates
             .as_ref()
-            .is_none_or(|pinned| end_entity.as_ref() == pinned.as_slice())
+            .is_none_or(|pinned| pinned.iter().any(|c| end_entity.as_ref() == c.as_slice()))
         {
             Ok(ServerCertVerified::assertion())
         } else {

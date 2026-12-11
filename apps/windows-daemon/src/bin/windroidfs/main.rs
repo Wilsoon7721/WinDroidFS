@@ -237,6 +237,21 @@ fn main() {
             .spawn(move || supervise(&shared))
             .expect("failed to start the supervisor thread")
     };
+    {
+        let (shared, quitting) = (shared.clone(), shared.clone());
+        wifi::watch(
+            move || {
+                let settings = shared.settings();
+                if settings.enabled
+                    && matches!(settings.link, LinkChoice::Auto | LinkChoice::Wifi)
+                    && shared.status() == Status::WaitingForPhone
+                {
+                    shared.watch.wake();
+                }
+            },
+            move || quitting.quit.load(Ordering::SeqCst),
+        );
+    }
 
     match Tray::new(&shared) {
         Ok(tray) => tray.run(&shared),
