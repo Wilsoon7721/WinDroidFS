@@ -60,6 +60,9 @@ const SETTLE: Duration = Duration::from_secs(20);
 const TETHER_RETRY: Duration = Duration::from_secs(2);
 
 const ICON_RESOURCE: u16 = 1;
+const ICON_CONNECTED: u16 = 2;
+const ICON_BUSY: u16 = 3;
+const ICON_PROBLEM: u16 = 4;
 
 /// WinFsp's FLOSS exception requires this notice and link in the user interface.
 const ABOUT_TEXT: &str = concat!(
@@ -143,6 +146,7 @@ struct Shared {
     restart: AtomicBool,
     /// Set by Reconnect: try again now, even though nothing about the phone changed since the last link ended.
     reconnect: AtomicBool,
+    manual: AtomicBool,
     quit: AtomicBool,
     /// Wakes when a USB device comes or goes, or when told to look again.
     watch: UsbWatch,
@@ -227,6 +231,7 @@ fn main() {
         session_stop: Mutex::new(Stop::new()),
         restart: AtomicBool::new(false),
         reconnect: AtomicBool::new(false),
+        manual: AtomicBool::new(false),
         quit: AtomicBool::new(false),
         watch: UsbWatch::new(),
         warned_speed: Mutex::new(None),
@@ -318,6 +323,7 @@ fn supervise(shared: &Shared) {
         if shared.reconnect.swap(false, Ordering::SeqCst) {
             held_at = None;
         }
+        let manual = shared.manual.swap(false, Ordering::SeqCst);
 
         let presence = session::presence(settings.link);
         // Straight after a link ended, the phone vanishing and reappearing on USB is re-enumeration, not a replug.
@@ -334,6 +340,9 @@ fn supervise(shared: &Shared) {
             }
             held_at = None;
             shared.set_status(Status::WaitingForPhone);
+            if manual {
+                notify::show("No phone found", nothing_found_hint(settings.link));
+            }
             shared.watch.wait(FALLBACK_POLL);
             continue;
         }
@@ -363,6 +372,7 @@ fn supervise(shared: &Shared) {
             link: settings.link,
         };
         let open_when_mounted = settings.open_on_mount && !remounting;
+        let announce_mount = manual || !settings.open_on_mount;
         remounting = false;
         let on_event = |event: Event| match event {
             Event::Connecting => shared.set_status(Status::Connecting),
@@ -398,6 +408,17 @@ fn supervise(shared: &Shared) {
                 usb_speed,
                 route,
             } => {
+                if announce_mount {
+                    let name = if device_name.is_empty() {
+                        "Your phone"
+                    } else {
+                        device_name.as_str()
+                    };
+                    notify::show(
+                        &format!("{name} is connected"),
+                        &format!("Mounted at {drive}: over {}.", route.name()),
+                    );
+                }
                 shared.set_status(Status::Mounted {
                     drive,
                     device_name,
@@ -413,6 +434,7 @@ fn supervise(shared: &Shared) {
         };
 
         let ended = session::run(&options, &stop, &on_event);
+        let was = shared.status();
         if matches!(ended, Ended::PhoneLost | Ended::ClosedByPhone)
             && session::presence(settings.link).tethered()
         {
@@ -430,8 +452,26 @@ fn supervise(shared: &Shared) {
         };
         held_at = Some(presence);
         ended_at = Instant::now();
+        if let Status::Mounted {
+            device_name,
+            route: Route::Wifi,
+            ..
+        } = &was
+        {
+            let name = if device_name.is_empty() {
+                "your phone"
+            } else {
+                device_name.as_str()
+            };
+            notify::show(
+                &format!("Lost the Wi-Fi connection to {name}"),
+                "Choose Connect now in the tray menu to try again.",
+            );
+        } else if manual {
+            notify::show("Couldn't connect", &message);
+        }
         shared.set_status(Status::Ended(format!(
-            "{message} Choose Reconnect, or replug the phone, to try again."
+            "{message} Choose Connect now, or replug the phone, to try again."
         )));
     }
 }
@@ -452,6 +492,7 @@ struct Tray {
     status: MenuItem,
     open: MenuItem,
     reconnect: MenuItem,
+    shown_icon: u16,
     enabled: CheckMenuItem,
     drives: Vec<(DriveChoice, CheckMenuItem)>,
     links: Vec<(LinkChoice, CheckMenuItem)>,
@@ -473,7 +514,7 @@ impl Tray {
 
         let status = MenuItem::new("", false, None);
         let open = MenuItem::new("Open drive", false, None);
-        let reconnect = MenuItem::new("Reconnect", false, None);
+        let reconnect = MenuItem::new("Connect now", false, None);
         let enabled =
             CheckMenuItem::new("Mount phones when plugged in", true, settings.enabled, None);
 
@@ -586,6 +627,7 @@ impl Tray {
             status,
             open,
             reconnect,
+            shown_icon: ICON_RESOURCE,
             enabled,
             drives,
             links,
@@ -634,8 +676,7 @@ impl Tray {
         } else if id == self.open.id() {
             open_drive(shared);
         } else if id == self.reconnect.id() {
-            shared.reconnect.store(true, Ordering::SeqCst);
-            shared.watch.wake();
+            connect_now(shared);
         } else if id == self.pair.id() {
             std::thread::spawn(pair_over_wifi);
         } else if id == self.forget.id() {
@@ -710,7 +751,11 @@ impl Tray {
             ..
         } = event
         {
-            open_drive(shared);
+            if can_connect_now(shared) {
+                connect_now(shared);
+            } else {
+                open_drive(shared);
+            }
         }
     }
 
@@ -756,9 +801,21 @@ impl Tray {
                 self.open.set_enabled(false);
             }
         }
-        self.reconnect
-            .set_enabled(matches!(status, Status::Ended(_)));
+        self.reconnect.set_enabled(can_connect_now(shared));
         self.enabled.set_checked(shared.settings().enabled);
+
+        let icon = match status {
+            Status::Mounted { .. } => ICON_CONNECTED,
+            Status::Connecting | Status::WaitingForApp | Status::WaitingForUnlock => ICON_BUSY,
+            Status::NoService | Status::Ended(_) => ICON_PROBLEM,
+            Status::Off | Status::WaitingForPhone => ICON_RESOURCE,
+        };
+        if icon != self.shown_icon
+            && let Ok(image) = Icon::from_resource(icon, None)
+        {
+            let _ = self.icon.set_icon(Some(image));
+            self.shown_icon = icon;
+        }
     }
 }
 
@@ -879,6 +936,35 @@ fn open_log_folder() {
     };
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+}
+
+fn can_connect_now(shared: &Shared) -> bool {
+    shared.settings().enabled
+        && matches!(
+            shared.status(),
+            Status::WaitingForPhone | Status::Ended(_) | Status::NoService
+        )
+}
+
+fn connect_now(shared: &Shared) {
+    shared.manual.store(true, Ordering::SeqCst);
+    shared.reconnect.store(true, Ordering::SeqCst);
+    shared.set_status(Status::Connecting);
+    shared.watch.wake();
+}
+
+fn nothing_found_hint(link: LinkChoice) -> &'static str {
+    match link {
+        LinkChoice::Wifi => {
+            "Open WinDroidFS on a paired phone on the same Wi-Fi, then choose Connect now again."
+        }
+        LinkChoice::Adb => "Plug the phone in with USB debugging on, then try again.",
+        LinkChoice::Tethering => "Plug the phone in and turn on USB tethering, then try again.",
+        LinkChoice::DirectUsb => "Plug the phone in with a USB cable, then try again.",
+        LinkChoice::Auto => {
+            "Plug the phone in, or open WinDroidFS on a phone paired for Wi-Fi, then try again."
+        }
+    }
 }
 
 /// Open the mounted drive in Explorer if there is one.

@@ -32,6 +32,9 @@ fn main() {
 fn embed_icon(out_dir: &Path) {
     println!("cargo:rerun-if-changed=assets/icon.rc");
     println!("cargo:rerun-if-changed=assets/windroidfs.ico");
+    println!("cargo:rerun-if-changed=assets/windroidfs-connected.ico");
+    println!("cargo:rerun-if-changed=assets/windroidfs-busy.ico");
+    println!("cargo:rerun-if-changed=assets/windroidfs-problem.ico");
     println!("cargo:rerun-if-env-changed=WINDROIDFS_RC");
 
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
