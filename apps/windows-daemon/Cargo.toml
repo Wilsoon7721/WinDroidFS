@@ -1,6 +1,6 @@
 [package]
 name = "windows-daemon"
-version = "1.2.0"
+version = "1.2.1-beta.1"
 edition = "2024"
 authors = ["Wilson Oon"]
 license = "GPL-3.0-only"
