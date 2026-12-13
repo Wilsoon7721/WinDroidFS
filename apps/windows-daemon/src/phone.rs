@@ -24,6 +24,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const NETWORK_REPLY_TIMEOUT: Duration = Duration::from_secs(45);
 const NETWORK_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
 const SLOW_REQUEST: Duration = Duration::from_secs(5);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// After this long with no requests, the link thread pings the phone to check it's still there
 const HEARTBEAT_AFTER: Duration = Duration::from_secs(3);
@@ -300,7 +301,15 @@ impl PhoneClient {
 
     /// Send a write-type request and unwrap its `OperationResponse`
     fn operation(&self, payload: Payload) -> Result<OperationResponse, PhoneError> {
-        let Payload::OpResponse(resp) = self.call(payload)? else {
+        self.operation_within(payload, self.reply_timeout)
+    }
+
+    fn operation_within(
+        &self,
+        payload: Payload,
+        timeout: Duration,
+    ) -> Result<OperationResponse, PhoneError> {
+        let Payload::OpResponse(resp) = self.call_within(payload, timeout)? else {
             return Err(PhoneError::UnexpectedReply);
         };
         if !resp.success {
@@ -346,18 +355,24 @@ impl PhoneClient {
 
     /// Delete a file or an empty folder
     pub fn delete(&self, path: &str) -> Result<(), PhoneError> {
-        self.operation(Payload::DeleteRequest(DeleteRequest {
-            path: path.to_string(),
-        }))
+        self.operation_within(
+            Payload::DeleteRequest(DeleteRequest {
+                path: path.to_string(),
+            }),
+            SYNC_TIMEOUT,
+        )
         .map(|_| ())
     }
 
     pub fn rename(&self, from: &str, to: &str, replace_existing: bool) -> Result<(), PhoneError> {
-        self.operation(Payload::RenameRequest(RenameRequest {
-            from_path: from.to_string(),
-            to_path: to.to_string(),
-            replace_existing,
-        }))
+        self.operation_within(
+            Payload::RenameRequest(RenameRequest {
+                from_path: from.to_string(),
+                to_path: to.to_string(),
+                replace_existing,
+            }),
+            SYNC_TIMEOUT,
+        )
         .map(|_| ())
     }
 
@@ -397,9 +412,12 @@ impl PhoneClient {
 
     /// Have the phone close and sync a file it has been writing.
     pub fn flush(&self, path: &str) -> Result<(), PhoneError> {
-        self.operation(Payload::FlushRequest(FlushRequest {
-            path: path.to_string(),
-        }))
+        self.operation_within(
+            Payload::FlushRequest(FlushRequest {
+                path: path.to_string(),
+            }),
+            SYNC_TIMEOUT,
+        )
         .map(|_| ())
     }
 }
