@@ -23,6 +23,7 @@ use crate::windroid::{
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const NETWORK_REPLY_TIMEOUT: Duration = Duration::from_secs(45);
 const NETWORK_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
+const SLOW_REQUEST: Duration = Duration::from_secs(5);
 
 /// After this long with no requests, the link thread pings the phone to check it's still there
 const HEARTBEAT_AFTER: Duration = Duration::from_secs(3);
@@ -601,20 +602,25 @@ fn link_thread(
             _ => false,
         };
 
-        if let Err(e) = &result {
-            // Which request the phone was stuck on, when it stops answering, is the only clue to why.
-            let (level, verdict) = if link_failed {
-                (log::Level::Warn, "giving up on the link")
-            } else {
-                (log::Level::Debug, "the link is still up")
-            };
-            if !matches!(e, PhoneError::Remote { .. }) {
-                log::log!(
-                    level,
+        let took = started.elapsed();
+        match &result {
+            Err(PhoneError::Remote { .. }) => {}
+            Err(e) => {
+                // Which request the phone was stuck on, when it stops answering, is the only clue to why.
+                let verdict = if link_failed {
+                    "giving up on the link"
+                } else {
+                    "the link is still up"
+                };
+                log::warn!(
                     "⚠️  {what} failed after {:.1}s: {e}; {verdict}.",
-                    started.elapsed().as_secs_f32()
+                    took.as_secs_f32()
                 );
             }
+            Ok(_) if took >= SLOW_REQUEST => {
+                log::info!("🐢 The phone took {:.1}s for a {what}.", took.as_secs_f32());
+            }
+            Ok(_) => {}
         }
         let _ = job.reply.send(result);
         if link_failed {
