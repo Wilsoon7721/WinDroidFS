@@ -1,6 +1,8 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
+set "PC_ONLY="
+if /i "%~1"=="pc" set "PC_ONLY=1"
 
 for /f "tokens=2 delims==" %%v in ('findstr /b /c:"version = " apps\windows-daemon\Cargo.toml') do if not defined VERSION set "VERSION=%%~v"
 set "VERSION=%VERSION: =%"
@@ -15,7 +17,7 @@ set "APK_VERSION=%APK_VERSION: =%"
 set "APK_VERSION=%APK_VERSION:"=%"
 for /f "tokens=3" %%v in ('findstr /b /c:"#define AppVersion " apps\windows-daemon\installer\windroidfs.iss') do set "SETUP_VERSION=%%~v"
 
-if not "%APK_VERSION%"=="%VERSION%" (
+if not defined PC_ONLY if not "%APK_VERSION%"=="%VERSION%" (
     echo Version mismatch: Cargo.toml says %VERSION%, build.gradle.kts says %APK_VERSION%.
     exit /b 1
 )
@@ -43,6 +45,7 @@ pushd apps\windows-daemon
 cargo build --release || goto :failed
 "%ISCC%" /Q /O"%~dp0." /F"WinDroidFS-Setup-%VERSION%" installer\windroidfs.iss || goto :failed
 popd
+if defined PC_ONLY goto :done
 
 echo === Building WinDroidFS %VERSION% for Android
 if exist "%APK_OUT%" rmdir /s /q "%APK_OUT%"
@@ -55,9 +58,10 @@ if not exist "%APK_OUT%\app-release.apk" (
 )
 copy /y "%APK_OUT%\app-release.apk" "%APK%" >nul || exit /b 1
 
+:done
 echo.
 echo === Done
-for %%f in ("%SETUP%" "%APK%") do (
+for %%f in ("%SETUP%" "%APK%") do if exist "%%~f" (
     echo %%~f  %%~zf bytes
     certutil -hashfile "%%~f" SHA256 | findstr /v ":"
 )

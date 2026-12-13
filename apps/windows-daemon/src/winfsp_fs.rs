@@ -572,6 +572,7 @@ pub struct PhoneFile {
     info: Mutex<FileInfo>,
     /// Written to since the phone last synced it. Checked on cleanup and flush.
     dirty: AtomicBool,
+    held_size: Mutex<Option<u64>>,
     /// Entries handed to Windows across several `read_directory` calls. Only used for directories.
     dir_buffer: DirBuffer,
 }
@@ -582,6 +583,7 @@ impl PhoneFile {
             path: Mutex::new(path),
             info: Mutex::new(info),
             dirty: AtomicBool::new(false),
+            held_size: Mutex::new(None),
             dir_buffer: DirBuffer::new(),
         }
     }
@@ -591,11 +593,40 @@ impl PhoneFile {
     }
 
     fn info(&self) -> FileInfo {
-        lock(&self.info).clone()
+        let mut info = lock(&self.info).clone();
+        if let Some(held) = *lock(&self.held_size)
+            && held > info.file_size
+        {
+            info.file_size = held;
+            info.allocation_size = info
+                .allocation_size
+                .max(held.div_ceil(ALLOCATION_UNIT) * ALLOCATION_UNIT);
+        }
+        info
+    }
+
+    fn phone_size(&self) -> u64 {
+        lock(&self.info).file_size
     }
 
     fn set_info(&self, info: FileInfo) {
+        let mut held = lock(&self.held_size);
+        if held.is_some_and(|size| size <= info.file_size) {
+            *held = None;
+        }
         *lock(&self.info) = info;
+    }
+
+    fn held_size(&self) -> Option<u64> {
+        *lock(&self.held_size)
+    }
+
+    fn hold_size(&self, size: Option<u64>) {
+        *lock(&self.held_size) = size;
+    }
+
+    fn set_allocation_size(&self, size: u64) {
+        lock(&self.info).allocation_size = size;
     }
 
     fn is_dir(&self) -> bool {
@@ -717,8 +748,29 @@ impl PhoneFs {
         let result = self.files.truncate(&path, size);
         self.invalidate(&path);
         context.set_info(self.file_info(&result.map_err(nt_error)?));
+        context.hold_size(None);
         context.dirty.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn resize(&self, context: &PhoneFile, size: u64) -> winfsp::Result<()> {
+        if size > context.phone_size() {
+            context.hold_size(Some(size));
+            context.dirty.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        context.hold_size(None);
+        if size != context.phone_size() {
+            self.truncate_to(context, size)?;
+        }
+        Ok(())
+    }
+
+    fn apply_held_size(&self, context: &PhoneFile) -> winfsp::Result<()> {
+        match context.held_size() {
+            Some(size) if size > context.phone_size() => self.truncate_to(context, size),
+            _ => Ok(()),
+        }
     }
 
     /// Have the phone close and sync a file this handle has written to.
@@ -731,6 +783,42 @@ impl PhoneFs {
             return Err(nt_error(e));
         }
         Ok(())
+    }
+
+    fn read_from_phone(
+        &self,
+        path: &str,
+        info: &FileInfo,
+        size: u64,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> winfsp::Result<usize> {
+        let want = buffer.len();
+        if want == 0 {
+            return Ok(0);
+        }
+        // One phone request carries at most MAX_READ, so fill bigger reads in pieces.
+        if (want as u64) < read_cache::BLOCK {
+            return self
+                .files
+                .read_cached(path, size, info.last_write_time, offset, buffer)
+                .map_err(nt_error);
+        }
+        let mut filled = 0;
+        while filled < want {
+            let len = (want - filled).min(MAX_READ as usize) as u32;
+            let chunk = self
+                .files
+                .read(path, offset + filled as u64, len)
+                .map_err(nt_error)?;
+            let n = chunk.data.len().min(want - filled);
+            buffer[filled..filled + n].copy_from_slice(&chunk.data[..n]);
+            filled += n;
+            if chunk.eof || n == 0 {
+                break;
+            }
+        }
+        Ok(filled)
     }
 
     /// Copy the fixed security descriptor into WinFsp's buffer if it supplied one.
@@ -844,36 +932,16 @@ impl FileSystemContext for PhoneFs {
             return Ok(n as u32);
         }
 
-        // One phone request carries at most MAX_READ, so fill bigger reads in pieces.
         let want = buffer.len().min((size - offset) as usize);
-        if (want as u64) < read_cache::BLOCK {
-            let n = self
-                .files
-                .read_cached(
-                    &path,
-                    size,
-                    info.last_write_time,
-                    offset,
-                    &mut buffer[..want],
-                )
-                .map_err(nt_error)?;
-            return Ok(n as u32);
+        let on_phone = context.phone_size();
+        let from_phone = want.min(on_phone.saturating_sub(offset) as usize);
+        let filled =
+            self.read_from_phone(&path, &info, on_phone, offset, &mut buffer[..from_phone])?;
+        if filled < from_phone {
+            return Ok(filled as u32);
         }
-        let mut filled = 0;
-        while filled < want {
-            let len = (want - filled).min(MAX_READ as usize) as u32;
-            let chunk = self
-                .files
-                .read(&path, offset + filled as u64, len)
-                .map_err(nt_error)?;
-            let n = chunk.data.len().min(want - filled);
-            buffer[filled..filled + n].copy_from_slice(&chunk.data[..n]);
-            filled += n;
-            if chunk.eof || n == 0 {
-                break;
-            }
-        }
-        Ok(filled as u32)
+        buffer[filled..want].fill(0);
+        Ok(want as u32)
     }
 
     // Writes
@@ -985,14 +1053,12 @@ impl FileSystemContext for PhoneFs {
             // Windows reserving space before writing (a copy does this first).
             // The phone has no such thing, so only a reservation smaller than the data cuts the file.
             if new_size < current.file_size {
-                self.truncate_to(context, new_size)?;
+                self.resize(context, new_size)?;
             } else {
-                let mut info = current;
-                info.allocation_size = new_size.div_ceil(ALLOCATION_UNIT) * ALLOCATION_UNIT;
-                context.set_info(info);
+                context.set_allocation_size(new_size.div_ceil(ALLOCATION_UNIT) * ALLOCATION_UNIT);
             }
         } else if new_size != current.file_size {
-            self.truncate_to(context, new_size)?;
+            self.resize(context, new_size)?;
         }
         *file_info = context.info();
         Ok(())
@@ -1064,12 +1130,18 @@ impl FileSystemContext for PhoneFs {
         if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
             // The phone closes the file if it has it open for writing, so no sync is needed.
             context.dirty.store(false, Ordering::SeqCst);
+            context.hold_size(None);
             if let Err(e) = self.files.delete(&path) {
                 log::warn!("⚠️  Couldn't delete {path} on the phone: {e}");
             }
             self.invalidate(&path);
-        } else if self.sync(context).is_err() {
-            log::warn!("⚠️  Couldn't sync {path} on the phone");
+        } else {
+            if self.apply_held_size(context).is_err() {
+                log::warn!("⚠️  Couldn't set the size of {path} on the phone");
+            }
+            if self.sync(context).is_err() {
+                log::warn!("⚠️  Couldn't sync {path} on the phone");
+            }
         }
     }
 
@@ -1396,6 +1468,37 @@ mod tests {
         assert_eq!(fs::read(backing.join("new.txt")).unwrap(), b"hi there");
 
         // Truncating through set_len.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(format!("{root}new.txt"))
+            .unwrap()
+            .set_len(2)
+            .unwrap();
+        assert_eq!(fs::read(backing.join("new.txt")).unwrap(), b"hi");
+
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(format!("{root}new.txt"))
+                .unwrap();
+            f.set_len(3_000_000).unwrap();
+            assert_eq!(f.metadata().unwrap().len(), 3_000_000);
+            assert_eq!(fs::metadata(backing.join("new.txt")).unwrap().len(), 2);
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let mut grown = Vec::new();
+            f.read_to_end(&mut grown).unwrap();
+            assert_eq!(grown.len(), 3_000_000);
+            assert_eq!(&grown[..2], b"hi");
+            assert!(grown[2..].iter().all(|&b| b == 0));
+            f.seek(SeekFrom::Start(2)).unwrap();
+            f.write_all(b"!").unwrap();
+        }
+        let grown = fs::read(backing.join("new.txt")).unwrap();
+        assert_eq!(grown.len(), 3_000_000);
+        assert_eq!(&grown[..3], b"hi!");
+        assert!(grown[3..].iter().all(|&b| b == 0));
         fs::OpenOptions::new()
             .write(true)
             .open(format!("{root}new.txt"))

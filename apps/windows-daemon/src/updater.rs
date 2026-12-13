@@ -89,13 +89,20 @@ fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-fn parse(version: &str) -> Option<(u32, u32, u32)> {
-    let core = version.split(['-', '+']).next()?;
+fn parse(version: &str) -> Option<(u32, u32, u32, bool)> {
+    let core = version.split('+').next()?;
+    let (core, released) = match core.split_once('-') {
+        Some((core, _)) => (core, false),
+        None => (core, true),
+    };
     let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
     let major = parts.next()??;
     let minor = parts.next().unwrap_or(Some(0))?;
     let patch = parts.next().unwrap_or(Some(0))?;
-    parts.next().is_none().then_some((major, minor, patch))
+    parts
+        .next()
+        .is_none()
+        .then_some((major, minor, patch, released))
 }
 
 pub fn download(setup: &Setup) -> io::Result<PathBuf> {
@@ -292,6 +299,10 @@ mod tests {
         assert!(!is_newer("1.1.0", "1.1.0"));
         assert!(!is_newer("1.0.9", "1.1.0"));
         assert!(!is_newer("1.2.0-beta", "1.2.0"));
+        assert!(is_newer("1.2.1", "1.2.1-beta.1"));
+        assert!(is_newer("1.2.1-beta.1", "1.2.0"));
+        assert!(!is_newer("1.2.1-beta.1", "1.2.1"));
+        assert!(!is_newer("1.2.1+build", "1.2.1"));
         assert!(!is_newer("garbage", "1.0.0"));
     }
 
